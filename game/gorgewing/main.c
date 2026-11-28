@@ -29,6 +29,7 @@
  */
 #include "papp/papp.h"
 #include "e3d.h"
+#include "../common/gmenu.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -2951,11 +2952,26 @@ static int presenter_main(void *arg)
 
 static e3d_t *g_e;
 
-static int menu(const char *title, const char *const *items, int n)
+static void str_up(char *d, const char *s, size_t n)
+{
+    size_t i = 0;
+    for (; s[i] && i + 1 < n; i++)
+        d[i] = (s[i] >= 'a' && s[i] <= 'z') ? (char)(s[i] - 32) : s[i];
+    d[i] = 0;
+}
+
+/* the games' own menu (game/common/gmenu.h): left/right changes a setting, A / X chooses */
+static void gm_click(int k)
+{
+    sfx(k == 2 ? 880.f : k == 1 ? 660.f : 520.f, k == 2 ? 880.f : k == 1 ? 660.f : 520.f, 35, WAVE_SQUARE, 0.07f);
+}
+
+static int menu_rows(const char *title, gm_row_t *rows, int n)
 {
     papp_sem_take(g_pres_done, PAPP_WAIT_FOREVER);   /* nothing is being presented now */
     s_eng_vol = s_roar_vol = 0;
-    int r = papp_ui_menu(title, items, n, 0);
+    gm_ctx_t c = { g_surf, W, H, g_pres_buf, gm_click };
+    int r = gm_menu(&c, title, rows, n, 0);
     papp_sem_give(g_pres_done);
     papp_input_flush();
     s_prev_btn = ~0u;          /* ignore the buttons still held */
@@ -2963,29 +2979,44 @@ static int menu(const char *title, const char *const *items, int n)
     return r;
 }
 
+/* a list of actions; the labels in upper case (the font has no lower case) */
+__attribute__((unused)) static int menu(const char *title, const char *const *items, int n)
+{
+    gm_row_t rows[8];
+    char lab[8][40], t[40];
+    if (n > 8)
+        n = 8;
+    for (int i = 0; i < n; i++) {
+        str_up(lab[i], items[i], sizeof(lab[i]));
+        rows[i] = (gm_row_t){ lab[i], NULL, 0, NULL };
+    }
+    str_up(t, title, sizeof(t));
+    return menu_rows(t, rows, n);
+}
+
 /* returns false to exit */
 static bool pause_menu(void)
 {
     enum { M_RESUME, M_RESTART, M_PITCH, M_SOUND, M_HAZE, M_FPS, M_EXIT };
+    static const char *const onoff[] = { "OFF", "ON" }, *const pitch[] = { "NORMAL", "INVERTED" };
     bool title = g_state == ST_TITLE;
-    const char *const items[] = { title ? "Back" : "Resume", title ? "Start a run" : "Restart run",
-                                  g_invert ? "Pitch: inverted" : "Pitch: normal", g_sound_on ? "Sound: on" : "Sound: off",
-                                  g_haze ? "Haze: on" : "Haze: off", g_show_fps ? "Show fps: on" : "Show fps: off", "Exit" };
-    int r = menu("Gorgewing", items, 7);   /* papp_ui_menu shows 7 at most */
-    if (r == M_RESTART)
-        new_game();
-    else if (r == M_PITCH || r == M_SOUND || r == M_HAZE || r == M_FPS) {
-        if (r == M_PITCH)
-            g_invert = !g_invert;
-        else if (r == M_SOUND)
-            g_sound_on = !g_sound_on;
-        else if (r == M_HAZE) {
-            g_haze = !g_haze;
+    int inv = g_invert, snd = g_sound_on, haze = g_haze, fps = g_show_fps;
+    gm_row_t rows[] = { GM_ACT(title ? "BACK" : "RESUME"), GM_ACT(title ? "START A RUN" : "RESTART RUN"),
+                        GM_OPT("PITCH", pitch, 2, &inv), GM_OPT("SOUND", onoff, 2, &snd), GM_OPT("HAZE", onoff, 2, &haze),
+                        GM_OPT("SHOW FPS", onoff, 2, &fps), GM_ACT("EXIT") };
+    int r = menu_rows("GORGEWING", rows, 7);
+    if (inv != g_invert || snd != g_sound_on || haze != g_haze || fps != g_show_fps) {   /* left/right: saved */
+        g_invert = inv;
+        g_sound_on = snd;
+        g_show_fps = fps;
+        if (haze != g_haze) {
+            g_haze = haze;
             e3d_params_get(g_e)->fog_density = g_haze ? FOG_DENS : 0.f;
-        } else
-            g_show_fps = !g_show_fps;
+        }
         settings_io(true);
     }
+    if (r == M_RESTART)
+        new_game();
     return r != M_EXIT && !papp_exit_requested();
 }
 

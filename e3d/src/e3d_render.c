@@ -198,12 +198,24 @@ static int worker_main(void *arg)
 }
 #endif
 
+/* A tile buffer in internal SRAM while that leaves DMA_RESERVE of it, else in PSRAM (slower):
+ * with too little left the SD card can't read or write (a launcher with Bluetooth up has
+ * ~150 KB free; two 320-wide tiles are 72 KB) */
+static void *tile_buf(size_t n)
+{
+#ifndef E3D_HOST
+    if (e3d_port_dma_free() < DMA_RESERVE + n + 1024)
+        return e3d_port_ext_alloc(n);
+#endif
+    return alloc_fast(n);
+}
+
 static bool tile_alloc(tile_t *t, int w)
 {
     size_t n = (size_t)w * TILE_H;
-    t->c = alloc_fast(n * sizeof(uint16_t));
-    t->z = alloc_fast(n * sizeof(int32_t));
-    t->s = alloc_fast(n);
+    t->c = tile_buf(n * sizeof(uint16_t));
+    t->z = tile_buf(n * sizeof(int32_t));
+    t->s = tile_buf(n);
     return t->c && t->z && t->s;
 }
 

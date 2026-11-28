@@ -30,6 +30,7 @@
  */
 #include "papp/papp.h"
 #include "e3d.h"
+#include "../common/gmenu.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -1113,6 +1114,7 @@ typedef struct {
     int   gear;
     float rpm;
     int   idx;                  /* nearest track sample */
+    float fsat;                 /* how far the front tyres are past their grip, 0.. (wheel force feedback) */
     uint8_t surf;
 } car_t;
 
@@ -1222,6 +1224,7 @@ static void car_step(car_t *c, const drive_t *in, float dt)
     fy -= drag * vl;
     c->pf = fy_f;
     c->pr = fy_r;
+    c->fsat = lim_f > 1.f ? fmaxf(0, fabsf(CAR_CF * af) / lim_f - 1.f) : 1.f;
     float tq = CAR_A * (fx_f * sinf(d) + fy_f * cosf(d)) - CAR_B * fy_r;
     /* stability aid: pulls the yaw rate towards what the front wheels ask, within the grip.
      * Without it a slide on the loose stuff at speed went on for 2-3 s after the wheel was
@@ -1332,9 +1335,13 @@ static bool  g_auto, g_icon, g_auto_rec, g_show_fps, g_evening;
 /* how the player drives: the board's roller + the touch screen; a gamepad (d-pad / left stick
    steer, R2 / UP gas); or twin sticks (right stick steers, left stick up = gas, down = brake).
    -1 until chosen: the roller if the board has one, else the gamepad. */
-enum { CTRL_ROLLER, CTRL_PAD, CTRL_TWIN, NCTRL_MODES };
-static const char *const ctrl_name[NCTRL_MODES] = { "Touch + roller", "Gamepad", "Twin stick" };
+enum { CTRL_ROLLER, CTRL_PAD, CTRL_TWIN, CTRL_WHEEL, NCTRL_MODES };
+static const char *const ctrl_name[NCTRL_MODES] = { "Touch + roller", "Gamepad", "Twin stick", "FF wheel" };
 static int g_ctrl = -1;
+/* FF wheel: lock to lock in degrees (the launcher turns the wheel's own limit to it) */
+static const int k_wheel_rot[] = { 270, 360, 540, 900 };
+#define NWHEEL_ROT ((int)(sizeof(k_wheel_rot) / sizeof(k_wheel_rot[0])))
+static int g_wheel_rot = 360;
 /* swap the two triggers (analog and buttons), for pads that report them the other way round */
 static bool g_swap_trig;   /* g_auto_rec: the computer's times count (testing) */
 static float g_msg_t;
@@ -1364,6 +1371,8 @@ static bool g_look_dirty;                 /* the evening switch changed: apply_l
 static bool g_nofog;                      /* test switch: evening without the haze */
 static bool g_notes_on = true;
 
+static bool    g_ghost_on = true;
+
 static void settings_io(bool save)
 {
     if (save) {
@@ -1371,8 +1380,8 @@ static void settings_io(bool save)
         mkdir(DATA_DIR, 0777);
         FILE *f = fopen(SET_PATH, "w");
         if (f) {
-            fprintf(f, "evening=%d\nstage=%d\ncontrols=%d\ntriggers=%d\n", g_evening ? 1 : 0, g_stage, g_ctrl,
-                    g_swap_trig ? 1 : 0);
+            fprintf(f, "evening=%d\nstage=%d\ncontrols=%d\ntriggers=%d\nwheel=%d\nghost=%d\n", g_evening ? 1 : 0,
+                    g_stage, g_ctrl, g_swap_trig ? 1 : 0, g_wheel_rot, g_ghost_on ? 1 : 0);
             fclose(f);
         }
     } else {
@@ -1387,8 +1396,12 @@ static void settings_io(bool save)
             }
             if (fscanf(f, "controls=%d ", &v) == 1 && v >= 0 && v < NCTRL_MODES)
                 g_ctrl = v;
-            if (fscanf(f, "triggers=%d", &v) == 1)
+            if (fscanf(f, "triggers=%d ", &v) == 1)
                 g_swap_trig = v != 0;
+            if (fscanf(f, "wheel=%d ", &v) == 1 && v >= 40 && v <= 900)
+                g_wheel_rot = v;
+            if (fscanf(f, "ghost=%d", &v) == 1)
+                g_ghost_on = v != 0;
             fclose(f);
         }
     }
@@ -1433,7 +1446,6 @@ static bool    g_rec_ok;                  /* this lap was recorded from its star
 static float   g_ghost_t;                 /* the ghost's lap time, 0 = none */
 static float   g_cp_now[3], g_cp_ghost[3];
 static float   g_delta, g_delta_t;        /* split against the ghost, shown while g_delta_t > 0 */
-static bool    g_ghost_on = true;
 
 static void ghost_io(bool save)
 {
@@ -1830,7 +1842,8 @@ static actions_t read_input(papp_surface_t *surf, float dt)
     float ramp = (dig == 0 || dig * s_pad_steer < 0 ? 7.f : 3.5f) * dt;
     s_pad_steer += clampf(dig - s_pad_steer, -ramp, ramp);
     float pad_steer = s_pad_steer;
-    int sx = g_ctrl == CTRL_TWIN ? pad.rx : pad.lx;          /* twin sticks: the right one steers */
+    /* twin sticks: the right one steers; gamepad: the right stick, or the left */
+    int sx = g_ctrl == CTRL_TWIN ? pad.rx : abs(pad.rx) > abs(pad.lx) ? pad.rx : pad.lx;
     if (dig == 0 && (sx > 3600 || sx < -3600))
         pad_steer = stick_curve(sx);
 
@@ -1847,6 +1860,12 @@ static actions_t read_input(papp_surface_t *surf, float dt)
         pot = fabsf(v) < dz ? 0 : (v - copysignf(dz, v)) / (1.f - dz);
     }
     a.d.steer = pad_steer != 0 ? pad_steer : pot;
+    if (g_ctrl == CTRL_WHEEL) {
+        /* a wheel: absolute and linear, the turned wheel is the steering (no curve, a hair of dead zone) */
+        float v = clampf((float)pad.lx / 32767.f, -1.f, 1.f);
+        const float dz = 0.005f;
+        a.d.steer = fabsf(v) < dz ? 0 : (v - copysignf(dz, v)) / (1.f - dz);
+    }
 
     /* touch: the gas slider in the left bar, steering arrows bottom right of the view, BRAKE and
        REV in the right bar, the top-right corner pauses */
@@ -1942,6 +1961,131 @@ static void spawn_dust(float x, float y, float z, float vx, float vz, uint32_t r
 static float s_phys_acc;
 static float g_hit_t;
 
+/* ── Force-feedback wheel ────────────────────────────────────────────────────
+ * The centring spring grows with speed and goes light when the front tyres wash out (understeer);
+ * in a slide a steady push turns the wheel towards where the car travels (it countersteers by
+ * itself if let go); bumps on the loose surfaces and grass, and a kick on an impact. Off (the
+ * user's own spring back) on the title screen and in the menus. */
+static int32_t s_ff_spring = -2;
+static int     s_ff_force = 99999, s_ff_rum = -1;
+static float   s_ff_kick, s_ff_kick_dir, s_ff_bump, s_ff_bump_t, s_ff_hit_prev;
+
+static void wheel_ffb_off(void)
+{
+    papp_input_force(0, 0);
+    papp_input_spring(0, -1);
+    papp_input_rumble(0, 0, 0, 0);
+    s_ff_spring = -2;
+    s_ff_force = 99999;
+    s_ff_rum = -1;
+    s_ff_kick = 0;
+}
+
+static void wheel_set_mode(bool on)
+{
+    wheel_ffb_off();
+    papp_input_wheel_range(0, on ? (uint16_t)g_wheel_rot : 0);
+}
+
+static void wheel_ffb(float dt)
+{
+    const car_t *c = &g_car;
+    bool live = g_state == ST_RACE || g_state == ST_COUNT || g_state == ST_FINISH;
+    if (!live || g_auto) {
+        if (s_ff_spring != -1)
+            wheel_ffb_off();
+        s_ff_spring = -1;
+        return;
+    }
+    float speed = hypotf(c->vx, c->vz), sp = fminf(1.f, speed / 25.f);
+    /* spring: 15% standing, 50% at 90 km/h; down to 40% of that with the front sliding */
+    float light = fminf(1.f, c->fsat * 1.5f);
+    float spring = (0.15f + 0.35f * sp) * (1.f - 0.6f * light);
+    /* slide: the angle between heading and travel; + = travelling to the right of the nose */
+    float force = 0;
+    if (speed > 3.f && c->vf > 0) {
+        float beta = atan2f(c->vl, c->vf);
+        force += clampf(beta * 1.2f, -0.45f, 0.45f) * fminf(1.f, (speed - 3.f) / 8.f);
+    }
+    /* bumps: a random push now and then on the rough stuff, more with speed */
+    static const float k_rough[NSURF] = { 0, 0.10f, 0.14f, 0.22f, 0.26f, 0.06f, 0, 0.18f, 0.08f };
+    float rough = k_rough[c->surf] * fminf(1.f, speed / 15.f);
+    s_ff_bump_t -= dt;
+    if (s_ff_bump_t <= 0) {
+        s_ff_bump_t = 0.06f + frand() * 0.10f;
+        s_ff_bump = rough * (frand() * 2.f - 1.f);
+    }
+    force += s_ff_bump;
+    /* an impact: a sharp kick, gone in 0.3 s */
+    if (g_hit_t > s_ff_hit_prev + 0.1f) {
+        s_ff_kick = fminf(0.8f, 0.25f + g_shake * 0.1f);
+        s_ff_kick_dir = frand() < 0.5f ? -1.f : 1.f;
+    }
+    s_ff_hit_prev = g_hit_t;
+    if (s_ff_kick > 0) {
+        force += s_ff_kick * s_ff_kick_dir;
+        s_ff_kick = fmaxf(0, s_ff_kick - dt * 2.7f);
+    }
+    int32_t sv = (int32_t)(clampf(spring, 0, 1.f) * 65535.f) & ~0x3FF;      /* steps of 1024: fewer sends */
+    int fv = (int)(clampf(force, -1.f, 1.f) * 32767.f) & ~0xFF;
+    if (sv != s_ff_spring) {
+        papp_input_spring(0, sv);
+        s_ff_spring = sv;
+    }
+    if (fv != s_ff_force) {
+        papp_input_force(0, (int16_t)fv);
+        s_ff_force = fv;
+    }
+    /* a buzz off the road (grass and verges), with speed */
+    int rum = (c->surf == SURF_GRASS || c->surf == SURF_VERGE) && speed > 4.f ? (int)(fminf(1.f, speed / 20.f) * 9000.f) & ~0x3FF : 0;
+    if (rum != s_ff_rum) {
+        papp_input_rumble(0, (uint16_t)rum, 0, 0);
+        s_ff_rum = rum;
+    }
+}
+
+/* Gamepad rumble: the heavy motor kicks on an impact; the light one buzzes off the road (grass,
+   verges) and a little on the loose stuff and in slides, all with speed. Off in the menus. */
+static int s_rum_s = -1, s_rum_w = -1;
+static float s_rum_kick, s_rum_hit_prev;
+
+static void pad_rumble_off(void)
+{
+    papp_input_rumble(0, 0, 0, 0);
+    s_rum_s = s_rum_w = -1;
+    s_rum_kick = 0;
+}
+
+static void pad_rumble(float dt)
+{
+    const car_t *c = &g_car;
+    bool live = g_state == ST_RACE || g_state == ST_FINISH;
+    if (!live || g_auto) {
+        if (s_rum_s != 0 || s_rum_w != 0) {
+            papp_input_rumble(0, 0, 0, 0);
+            s_rum_s = s_rum_w = 0;
+        }
+        return;
+    }
+    float speed = hypotf(c->vx, c->vz), sp = fminf(1.f, speed / 20.f);
+    if (g_hit_t > s_rum_hit_prev + 0.1f)
+        s_rum_kick = fminf(1.f, 0.35f + g_shake * 0.12f);
+    s_rum_hit_prev = g_hit_t;
+    float heavy = s_rum_kick;
+    s_rum_kick = fmaxf(0, s_rum_kick - dt * 3.f);
+    static const float k_buzz[NSURF] = { 0, 0.06f, 0.10f, 0.35f, 0.40f, 0.04f, 0, 0.12f, 0.05f };
+    float slide = fabsf(c->vl) > 2.f ? fminf(1.f, (fabsf(c->vl) - 2.f) * 0.12f) : 0;
+    float light = k_buzz[c->surf] * sp + slide * 0.15f * sp;
+    if (c->surf == SURF_GRASS || c->surf == SURF_VERGE)
+        heavy = fmaxf(heavy, 0.12f * sp);                  /* a rumble under the light buzz off the road */
+    int sv = (int)(fminf(1.f, heavy) * 65535.f) & ~0x7FF, wv = (int)(fminf(1.f, light) * 65535.f) & ~0x7FF;
+    if (sv != s_rum_s || wv != s_rum_w) {
+        papp_input_rumble(0, (uint16_t)sv, (uint16_t)wv, 0);
+        s_rum_s = sv;
+        s_rum_w = wv;
+    }
+}
+
 static void update(const actions_t *act, float dt)
 {
     g_t += dt;
@@ -1967,6 +2111,12 @@ static void update(const actions_t *act, float dt)
         in.brake = 0.3f;
         in.rev = 0;
         in.hand = false;
+    }
+    /* brake at a stop (or already rolling back) drives backwards, as in most racing games; gas then
+       brakes the reversing car */
+    if (g_state == ST_RACE && !g_auto && in.brake > 0 && in.gas <= 0 && g_car.vf < 0.5f) {
+        in.rev = fmaxf(in.rev, in.brake);
+        in.brake = 0;
     }
     g_hand_held = in.hand;
     g_gas_show = in.gas;
@@ -2787,11 +2937,15 @@ static void draw_bars(uint16_t *px)
     fill(px, VR + 1, 0, W - VR - 1, H, 0x1083);
 }
 
+static bool g_tm_open;                    /* the title menu (below) is up */
+
 static void draw_hud(uint16_t *px, const actions_t *act, float fps)
 {
     char line[64], t1[16], t2[16];
     const car_t *c = &g_car;
     if (g_state == ST_TITLE) {
+        if (g_tm_open)
+            return;
         shade_box(px, 0, 40, W, 176, 4);
         text_c(px, 54, "DUSTLINE", 0xFFFF, 5);
         text_c(px, 96, "A RALLY STAGE AGAINST THE CLOCK", 0xFE60, 1);
@@ -2799,12 +2953,16 @@ static void draw_hud(uint16_t *px, const actions_t *act, float fps)
         text_c(px, 106, line, 0xFFFF, 1);
         if (((int)(g_t * 2.f)) & 1)
             text_c(px, 116, "PRESS A OR TAP TO RACE", 0xFFFF, 1);
-        if (g_ctrl == CTRL_TWIN) {
+        if (g_ctrl == CTRL_WHEEL) {
+            text_c(px, 134, g_swap_trig ? "WHEEL STEERS   MIDDLE PEDAL GAS   RIGHT PEDAL BRAKE   A BRAKE"
+                                        : "WHEEL STEERS   RIGHT PEDAL GAS   MIDDLE PEDAL BRAKE   A BRAKE", 0xA534, 1);
+            text_c(px, 144, "X HANDBRAKE  Y BACK ON ROAD  START PAUSE  FORCE FEEDBACK ON", 0xA534, 1);
+        } else if (g_ctrl == CTRL_TWIN) {
             text_c(px, 134, "R STICK STEERS   L STICK UP GAS   DOWN BRAKE   FULL DOWN REV", 0xA534, 1);
             snprintf(line, sizeof(line), "A OR %s BRAKE   X HANDBRAKE   Y BACK ON ROAD   START PAUSE", g_swap_trig ? "R2" : "L2");
             text_c(px, 144, line, 0xA534, 1);
         } else if (g_ctrl == CTRL_PAD) {
-            snprintf(line, sizeof(line), "LEFT/RIGHT OR STICK STEERS   %s OR UP GAS   A BRAKE", g_swap_trig ? "L2" : "R2");
+            snprintf(line, sizeof(line), "RIGHT STICK OR LEFT/RIGHT STEERS   %s OR UP GAS   A BRAKE", g_swap_trig ? "L2" : "R2");
             text_c(px, 134, line, 0xA534, 1);
             text_c(px, 144, "X HANDBRAKE  Y BACK ON ROAD  DOWN REVERSE  START PAUSE", 0xA534, 1);
         } else {
@@ -3098,34 +3256,66 @@ static int presenter_main(void *arg)
     return 0;
 }
 
-static int menu(const char *title, const char *const *items, int n)
+static void str_up(char *d, const char *s, size_t n)
+{
+    size_t i = 0;
+    for (; s[i] && i + 1 < n; i++)
+        d[i] = (s[i] >= 'a' && s[i] <= 'z') ? (char)(s[i] - 32) : s[i];
+    d[i] = 0;
+}
+
+/* the games' own menu (game/common/gmenu.h): left/right changes a setting, A / X chooses */
+static void gm_click(int k)
+{
+    sfx(k == 2 ? 880.f : k == 1 ? 660.f : 520.f, k == 2 ? 880.f : k == 1 ? 660.f : 520.f, 35, WAVE_SQUARE, 0.07f);
+}
+
+static int menu_rows(const char *title, gm_row_t *rows, int n)
 {
     papp_sem_take(g_pres_done, PAPP_WAIT_FOREVER);   /* nothing is being presented now */
     s_eng_vol = s_skid_vol = s_grit_vol = 0;
-    int r = papp_ui_menu(title, items, n, 0);
+    gm_ctx_t c = { g_surf, W, H, g_pres_buf, gm_click };
+    int r = gm_menu(&c, title, rows, n, 0);
     papp_sem_give(g_pres_done);
     papp_input_flush();
     s_prev_btn = ~0u;          /* ignore the buttons still held */
     return r;
 }
 
+/* a list of actions; the labels in upper case (the font has no lower case) */
+__attribute__((unused)) static int menu(const char *title, const char *const *items, int n)
+{
+    gm_row_t rows[8];
+    char lab[8][40], t[40];
+    if (n > 8)
+        n = 8;
+    for (int i = 0; i < n; i++) {
+        str_up(lab[i], items[i], sizeof(lab[i]));
+        rows[i] = (gm_row_t){ lab[i], NULL, 0, NULL };
+    }
+    str_up(t, title, sizeof(t));
+    return menu_rows(t, rows, n);
+}
+
 /* returns false to exit */
 static bool pause_menu(void)
 {
-    /* papp_ui_menu shows 7 items at most; a saved race is loaded by Continue on the title */
+    /* a saved race is loaded by Continue on the title; Ghost and Evening change with left/right */
     enum { M_RESUME, M_GHOST, M_EVENING, M_SAVE, M_SAVE_EXIT, M_RESTART, M_EXIT };
-    const char *const items[] = { "Resume", g_ghost_on ? "Ghost: on" : "Ghost: off",
-                                  g_evening ? "Evening: on" : "Evening: off", "Save race", "Save and exit",
-                                  "Restart race", "Exit" };
-    int r = menu("Dustline", items, 7);
-    if (r == M_EVENING) {
-        g_evening = !g_evening;
-        g_look_dirty = true;
+    static const char *const onoff[] = { "OFF", "ON" };
+    int gh = g_ghost_on, ev = g_evening;
+    gm_row_t rows[] = { GM_ACT("RESUME"), GM_OPT("GHOST", onoff, 2, &gh), GM_OPT("EVENING", onoff, 2, &ev), GM_ACT("SAVE RACE"),
+                        GM_ACT("SAVE AND EXIT"), GM_ACT("RESTART RACE"), GM_ACT("EXIT") };
+    int r = menu_rows("DUSTLINE", rows, 7);
+    if (gh != g_ghost_on || ev != g_evening) {
+        if (ev != g_evening) {
+            g_evening = ev;
+            g_look_dirty = true;
+        }
+        g_ghost_on = gh;
         settings_io(true);
-    } else if (r == M_GHOST) {
-        g_ghost_on = !g_ghost_on;
-        note(g_ghost_on ? "GHOST ON" : "GHOST OFF");
-    } else if (r == M_SAVE || r == M_SAVE_EXIT) {
+    }
+    if (r == M_SAVE || r == M_SAVE_EXIT) {
         bool ok = save_race();
         note(ok ? "RACE SAVED" : (g_state != ST_RACE && g_state != ST_COUNT) ? "NOTHING TO SAVE" : "COULD NOT SAVE");
         if (ok && r == M_SAVE_EXIT)
@@ -3208,61 +3398,205 @@ static bool stage_switch(int st)
     return ok;
 }
 
-static void start_menu(void)
+/* ── The title menu, drawn by the game ───────────────────────────────────────
+ * Up/down picks a row; left/right (or a tap on either side of a row) changes a setting;
+ * A / X or a tap on a race row starts it; A / X / B / START on a setting row closes the menu.
+ * Settings are applied and saved when it closes (a stage is built only then: ~0.8 s). */
+enum { TM_CONT, TM_NEW, TM_STAGE, TM_CTRL, TM_SWAP, TM_ROT };
+#define TM_ROW_H 22
+
+static int g_tm_sel, g_tm_stage, g_tm_ctrl, g_tm_rot;
+static bool g_tm_swap;
+static uint32_t s_tm_prev;
+static int s_tm_touch_n, s_tm_ydir, s_tm_xdir;
+
+static int tm_rows(int *rows)
 {
-    char cont[32], stg[40];
-    snprintf(cont, sizeof(cont), "Continue (lap %d)", g_save_lap + 1);
-    snprintf(stg, sizeof(stg), "Stage: %s", g_st->name);
-    char ctl[40];
-    snprintf(ctl, sizeof(ctl), "Controls: %s", ctrl_name[g_ctrl]);
-    const char *items[4];
-    int n = 0, i_cont = -1;
-    if (g_save_lap >= 0) {
-        i_cont = n;
-        items[n++] = cont;
+    int n = 0;
+    if (g_save_lap >= 0)
+        rows[n++] = TM_CONT;
+    rows[n++] = TM_NEW;
+    rows[n++] = TM_STAGE;
+    rows[n++] = TM_CTRL;
+    rows[n++] = TM_SWAP;
+    if (g_tm_ctrl == CTRL_WHEEL)
+        rows[n++] = TM_ROT;
+    return n;
+}
+
+static int tm_y0(int n) { return (H - n * TM_ROW_H) / 2 + 6; }
+
+static void tm_open(void)
+{
+    g_tm_open = true;
+    g_tm_sel = 0;
+    g_tm_stage = g_stage;
+    g_tm_ctrl = g_ctrl;
+    g_tm_swap = g_swap_trig;
+    g_tm_rot = g_wheel_rot;
+    papp_gamepad_t pad = { 0 };
+    s_tm_prev = papp_input_gamepad(0, &pad) ? pad.buttons : 0;     /* the press that opened it doesn't count */
+    s_tm_touch_n = 1;
+    s_tm_ydir = s_tm_xdir = 0;
+}
+
+static void tm_change(int row, int dir)
+{
+    if (row == TM_STAGE)
+        g_tm_stage = (g_tm_stage + dir + NSTAGES) % NSTAGES;
+    else if (row == TM_CTRL)
+        g_tm_ctrl = (g_tm_ctrl + dir + NCTRL_MODES) % NCTRL_MODES;
+    else if (row == TM_SWAP)
+        g_tm_swap = !g_tm_swap;
+    else if (row == TM_ROT) {
+        int k = 0;
+        while (k < NWHEEL_ROT && k_wheel_rot[k] != g_tm_rot)
+            k++;
+        g_tm_rot = k_wheel_rot[(k + dir + NWHEEL_ROT) % NWHEEL_ROT];
+    } else
+        return;
+    sfx(660, 660, 40, WAVE_SQUARE, 0.08f);
+}
+
+/* applies what the menu shows, saves it, closes */
+static void tm_close(void)
+{
+    g_tm_open = false;
+    s_prev_btn = ~0u;                         /* ignore the buttons still held */
+    if (g_tm_stage != g_stage) {
+        int c = g_tm_stage;
+        if (!stage_switch(c)) {
+            note("OUT OF MEMORY");
+            if (c != 0)
+                stage_switch(0);
+        }
     }
-    int i_new = n;
-    items[n++] = g_save_lap >= 0 ? "New race" : "Start race";
-    int i_stage = n;
-    items[n++] = stg;
-    int i_ctl = n;
-    items[n++] = ctl;
-    int r = menu("Dustline", items, n);
-    if (r == i_cont) {
+    if (g_tm_ctrl != g_ctrl) {
+        if (g_tm_ctrl == CTRL_WHEEL || g_ctrl == CTRL_WHEEL)
+            wheel_set_mode(g_tm_ctrl == CTRL_WHEEL);
+        else
+            pad_rumble_off();
+        g_ctrl = g_tm_ctrl;
+        s_touch_used = g_ctrl == CTRL_ROLLER;     /* the touch controls show again on a touch */
+    }
+    g_swap_trig = g_tm_swap;
+    if (g_tm_rot != g_wheel_rot) {
+        g_wheel_rot = g_tm_rot;
+        if (g_ctrl == CTRL_WHEEL)
+            wheel_set_mode(true);
+    }
+    settings_io(true);
+}
+
+static void tm_activate(int row)
+{
+    tm_close();
+    if (row == TM_CONT) {
         if (!load_race()) {
             note("SAVE DAMAGED");
             new_race();
         }
-    } else if (r == i_new)
+    } else if (row == TM_NEW)
         new_race();
-    else if (r == i_stage) {
-        const char *names[NSTAGES];
-        for (int i = 0; i < NSTAGES; i++)
-            names[i] = k_stage[i].name;
-        int c = menu("Stage", names, NSTAGES);
-        if (c >= 0 && c < NSTAGES && c != g_stage) {
-            if (!stage_switch(c)) {
-                note("OUT OF MEMORY");
-                if (c != 0)
-                    stage_switch(0);
-            }
-            settings_io(true);
+}
+
+static void tm_input(void)
+{
+    int rows[6], n = tm_rows(rows);
+    if (g_tm_sel >= n)
+        g_tm_sel = n - 1;
+    papp_gamepad_t pad = { 0 };
+    uint32_t held = papp_input_gamepad(0, &pad) ? pad.buttons : 0;
+    uint32_t press = held & ~s_tm_prev;
+    s_tm_prev = held;
+    /* the left stick too, as a d-pad (not a wheel's: it is turned) */
+    if (g_ctrl != CTRL_WHEEL) {
+        int ydir = pad.ly < -20000 ? -1 : pad.ly > 20000 ? 1 : 0, xdir = pad.lx < -20000 ? -1 : pad.lx > 20000 ? 1 : 0;
+        if (ydir && ydir != s_tm_ydir)
+            press |= ydir < 0 ? PAPP_BTN_UP : PAPP_BTN_DOWN;
+        if (xdir && xdir != s_tm_xdir)
+            press |= xdir < 0 ? PAPP_BTN_LEFT : PAPP_BTN_RIGHT;
+        s_tm_ydir = ydir;
+        s_tm_xdir = xdir;
+    }
+    if (press & PAPP_BTN_UP) {
+        g_tm_sel = (g_tm_sel + n - 1) % n;
+        sfx(520, 520, 30, WAVE_SQUARE, 0.06f);
+    }
+    if (press & PAPP_BTN_DOWN) {
+        g_tm_sel = (g_tm_sel + 1) % n;
+        sfx(520, 520, 30, WAVE_SQUARE, 0.06f);
+    }
+    if (press & (PAPP_BTN_LEFT | PAPP_BTN_RIGHT))
+        tm_change(rows[g_tm_sel], press & PAPP_BTN_LEFT ? -1 : 1);
+    if (press & (PAPP_BTN_A | PAPP_BTN_X)) {
+        tm_activate(rows[g_tm_sel]);
+        return;
+    }
+    if (press & (PAPP_BTN_B | PAPP_BTN_START | PAPP_BTN_SELECT)) {
+        tm_close();
+        return;
+    }
+    /* touch: a tap on a row picks it; on a setting row, the left / right third changes it */
+    papp_touch_point_t tp[1];
+    int tn = papp_disp_touch(g_surf, tp, 1);
+    if (tn > 0 && s_tm_touch_n == 0) {
+        int y0 = tm_y0(n), i = (tp[0].y - y0) / TM_ROW_H;
+        if (tp[0].y >= y0 && i >= 0 && i < n && tp[0].x >= VX && tp[0].x < VR) {
+            int row = rows[i];
+            g_tm_sel = i;
+            if (row == TM_CONT || row == TM_NEW)
+                tm_activate(row);
+            else if (tp[0].x < VX + VW / 3)
+                tm_change(row, -1);
+            else if (tp[0].x >= VR - VW / 3)
+                tm_change(row, 1);
+        } else if (tp[0].y < y0 - 10 || tp[0].y > y0 + n * TM_ROW_H + 10)
+            tm_close();                       /* a tap outside the box */
+    }
+    s_tm_touch_n = tn > 0 ? tn : 0;
+}
+
+static void tm_arrow(uint16_t *px, int x, int y, int dir, uint16_t col)
+{
+    for (int r = 0; r < 7; r++) {
+        int w = 4 - abs(r - 3);
+        fill(px, dir < 0 ? x + 4 - w : x, y + r, w, 1, col);
+    }
+}
+
+static void tm_draw(uint16_t *px)
+{
+    int rows[6], n = tm_rows(rows), y0 = tm_y0(n);
+    shade_box(px, 0, 0, W, H, 3);
+    text_c(px, y0 - 26, "DUSTLINE", 0xFFFF, 2);
+    for (int i = 0; i < n; i++) {
+        int y = y0 + i * TM_ROW_H;
+        bool on = i == g_tm_sel;
+        fill(px, VX + 8, y, VW - 16, TM_ROW_H - 4, on ? 0x2A7F : 0x18C6);
+        char lab[32] = "", val[32] = "";
+        switch (rows[i]) {
+        case TM_CONT: snprintf(lab, sizeof(lab), "CONTINUE (LAP %d)", g_save_lap + 1); break;
+        case TM_NEW: snprintf(lab, sizeof(lab), "%s", g_save_lap >= 0 ? "NEW RACE" : "START RACE"); break;
+        case TM_STAGE: snprintf(lab, sizeof(lab), "STAGE"); snprintf(val, sizeof(val), "%s", k_stage[g_tm_stage].name); break;
+        case TM_CTRL: snprintf(lab, sizeof(lab), "CONTROLS"); str_up(val, ctrl_name[g_tm_ctrl], sizeof(val)); break;
+        case TM_SWAP: snprintf(lab, sizeof(lab), "SWAP L2/R2"); snprintf(val, sizeof(val), "%s", g_tm_swap ? "ON" : "OFF"); break;
+        case TM_ROT: snprintf(lab, sizeof(lab), "WHEEL TURN"); snprintf(val, sizeof(val), "%d DEG", g_tm_rot); break;
         }
-    } else if (r == i_ctl) {
-        const char *items[NCTRL_MODES + 1];
-        for (int i = 0; i < NCTRL_MODES; i++)
-            items[i] = ctrl_name[i];
-        items[NCTRL_MODES] = g_swap_trig ? "Swap L2 and R2: on" : "Swap L2 and R2: off";
-        int c = menu("Controls", items, NCTRL_MODES + 1);
-        if (c == NCTRL_MODES) {
-            g_swap_trig = !g_swap_trig;
-            settings_io(true);
-        } else if (c >= 0 && c < NCTRL_MODES && c != g_ctrl) {
-            g_ctrl = c;
-            s_touch_used = c == CTRL_ROLLER;     /* the touch controls show again on a touch */
-            settings_io(true);
+        uint16_t col = on ? 0xFFFF : 0xBDF7;
+        int ty = y + (TM_ROW_H - 4 - 8) / 2;
+        if (!val[0]) {
+            text_c(px, ty, lab, col, 1);
+            continue;
+        }
+        text_at(px, VX + 16, ty, lab, col, 1);
+        text_r(px, VR - 28, ty, val, on ? 0xFE60 : col, 1);
+        if (on) {               /* arrows: the font has no < > */
+            tm_arrow(px, VR - 28 - text_w(val, 1) - 10, ty, -1, 0xFE60);
+            tm_arrow(px, VR - 22, ty, 1, 0xFE60);
         }
     }
+    text_c(px, y0 + n * TM_ROW_H + 4, "UP/DOWN PICK   LEFT/RIGHT CHANGE   A OR X OK", 0xA534, 1);
 }
 
 int main(int argc, char **argv)
@@ -3293,8 +3627,12 @@ int main(int argc, char **argv)
             g_laps = (int)clampf((float)atoi(argv[++i]), 1, 9);
     }
     srand((unsigned)papp_time_us());
+    papp_joystick_t joy;
+    bool ff_wheel = papp_input_joystick(0, &joy) && (joy.flags & PAPP_JOY_FORCE);
     if (g_ctrl < 0)
-        g_ctrl = papp_input_analog(PAPP_ANALOG_PADDLE) >= 0 ? CTRL_ROLLER : CTRL_PAD;
+        g_ctrl = ff_wheel ? CTRL_WHEEL : papp_input_analog(PAPP_ANALOG_PADDLE) >= 0 ? CTRL_ROLLER : CTRL_PAD;
+    if (g_ctrl == CTRL_WHEEL)
+        wheel_set_mode(true);
     s_touch_used = g_ctrl == CTRL_ROLLER;
 
     papp_surface_cfg_t cfg = { .width = W, .height = H, .format = PAPP_PIXFMT_RGB565,
@@ -3384,7 +3722,15 @@ int main(int argc, char **argv)
             g_look_dirty = false;
         }
         actions_t act = read_input(g_surf, dt);
+        if (g_tm_open) {
+            tm_input();
+            act.start = act.tap = act.pause = false;
+        }
         if (act.pause && g_state != ST_TITLE) {
+            if (g_ctrl == CTRL_WHEEL)
+                wheel_ffb_off();
+            else
+                pad_rumble_off();
             run = pause_menu();
             last = papp_time_us();
             continue;
@@ -3392,9 +3738,11 @@ int main(int argc, char **argv)
         bool go = act.start || act.tap;
         if (g_state == ST_TITLE) {
             if (go) {
-                start_menu();
-                last = papp_time_us();
-                continue;
+                if (g_ctrl == CTRL_WHEEL)
+                    wheel_ffb_off();
+                else
+                    pad_rumble_off();
+                tm_open();
             } else if (act.pause)
                 run = pause_menu();
         } else if (g_state == ST_FINISH && go && g_state_t > 2.f) {
@@ -3405,6 +3753,10 @@ int main(int argc, char **argv)
         if (g_icon)
             dt = 0;
         update(&act, dt);
+        if (g_ctrl == CTRL_WHEEL)
+            wheel_ffb(dt);
+        else if (g_ctrl == CTRL_PAD || g_ctrl == CTRL_TWIN)
+            pad_rumble(dt);
 
         uint16_t *px = fb[cur];
         int64_t t1 = papp_time_us();
@@ -3416,6 +3768,8 @@ int main(int argc, char **argv)
         draw_bars(px);
         if (!g_icon)
             draw_hud(px, &act, fps);
+        if (g_tm_open)
+            tm_draw(px);
         int64_t t4 = papp_time_us();
         tm_upd = t1 - now;
         tm_scene = t2 - t1;

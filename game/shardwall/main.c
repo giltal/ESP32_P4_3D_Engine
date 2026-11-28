@@ -19,6 +19,7 @@
  */
 #include "papp/papp.h"
 #include "e3d.h"
+#include "../common/gmenu.h"
 
 #include <errno.h>
 #include <math.h>
@@ -1088,14 +1089,44 @@ static int presenter_main(void *arg)
     return 0;
 }
 
-static int menu(const char *title, const char *const *items, int n)
+static void str_up(char *d, const char *s, size_t n)
+{
+    size_t i = 0;
+    for (; s[i] && i + 1 < n; i++)
+        d[i] = (s[i] >= 'a' && s[i] <= 'z') ? (char)(s[i] - 32) : s[i];
+    d[i] = 0;
+}
+
+/* the games' own menu (game/common/gmenu.h): left/right changes a setting, A / X chooses */
+static void gm_click(int k)
+{
+    sfx(k == 2 ? 880.f : k == 1 ? 660.f : 520.f, k == 2 ? 880.f : k == 1 ? 660.f : 520.f, 35, WAVE_SQUARE, 0.07f);
+}
+
+static int menu_rows(const char *title, gm_row_t *rows, int n)
 {
     papp_sem_take(g_pres_done, PAPP_WAIT_FOREVER);   /* nothing is being presented now */
-    int r = papp_ui_menu(title, items, n, 0);
+    gm_ctx_t c = { g_surf, W, H, g_pres_buf, gm_click };
+    int r = gm_menu(&c, title, rows, n, 0);
     papp_sem_give(g_pres_done);
     papp_input_flush();
     s_prev_btn = ~0u;          /* ignore the buttons still held */
     return r;
+}
+
+/* a list of actions; the labels in upper case (the font has no lower case) */
+static int menu(const char *title, const char *const *items, int n)
+{
+    gm_row_t rows[8];
+    char lab[8][40], t[40];
+    if (n > 8)
+        n = 8;
+    for (int i = 0; i < n; i++) {
+        str_up(lab[i], items[i], sizeof(lab[i]));
+        rows[i] = (gm_row_t){ lab[i], NULL, 0, NULL };
+    }
+    str_up(t, title, sizeof(t));
+    return menu_rows(t, rows, n);
 }
 
 static void note(const char *msg)
