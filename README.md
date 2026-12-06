@@ -25,11 +25,12 @@ The repository also has:
 
 - A **Python converter** that turns STL and OBJ models into engine meshes.
 - **Five examples**, including a full demo show.
-- **Five games** you can install on the launcher: [Shardwall](#a-game-shardwall), a 3D
+- **Six games** you can install on the launcher: [Shardwall](#a-game-shardwall), a 3D
   brick-breaker, [Voidmarch](#a-second-game-voidmarch), a 3D invaders game,
   [Driftrock](#a-third-game-driftrock), rocks in space in 3D, [Dustline](#a-fourth-game-dustline),
-  a rally stage against the clock, and [Gorgewing](#a-fifth-game-gorgewing), a jet fighter run
-  down a canyon.
+  a rally stage against the clock, [Gorgewing](#a-fifth-game-gorgewing), a jet fighter run
+  down a canyon, and [Space Karting](#a-sixth-game-space-karting), flying kart races with bonuses,
+  for up to four players on four consoles over ESP-NOW.
 - A **[user guide](docs/GUIDE.md)**.
 
 All the screenshots on this page come straight from a Guition JC1060P470C board (7"
@@ -553,6 +554,132 @@ game over), `god` (no damage, no fuel used), `secs N` (exit after N s), `fps`, `
 `keys` (log the buttons) or `icon` (a still close-up). Each run logs a `perf` line (average fps,
 the worst second, render times; every 60 s on a long run) and a `frame` line (where a frame goes).
 
+## A sixth game: Space Karting
+
+<p align="center">
+  <img src="docs/images/spacekarting.png" width="49%" alt="Space Karting: the orange kart from behind in the red canyon, colour hoops ahead, a rival kart beside it">
+  <img src="docs/images/spacekarting_tunnel.png" width="49%" alt="Inside a tunnel: dark tube, neon strips, a blast door ahead">
+  <img src="docs/images/spacekarting_laser.png" width="49%" alt="Neon Rift at dusk: a red laser beam across the purple canyon, a FLARES bonus held">
+  <img src="docs/images/spacekarting_results.png" width="49%" alt="FINISHED 1ST and the results table with the four drivers and their times">
+  <img src="docs/images/spacekarting_hoops.png" width="49%" alt="The kart close up through two colour hoops in a tunnel, rivals ahead">
+  <img src="docs/images/spacekarting_title.png" width="49%" alt="The title: SPACE KARTING and the controls over the canyon">
+</p>
+
+`game/spacekarting` is a kart race in the air: up to four karts fly three laps of a canyon, you
+against up to three computer drivers, or against other players on their own consoles (ESP-NOW,
+up to four). Karts steer and climb like Gorgewing's jet. Fly through the
+colour hoops for a boost and through the crystal pods for bonuses; tunnels, laser gates, blast
+doors, arches and updraft vents keep the race unpredictable. All names, karts and bonuses are
+the game's own.
+
+- **Code in modules** (`sk.h` lists them): `track.c` (a track is a table: shape, colours,
+  features), `kart.c` (flight and models), `items.c` (the bonus table), `ai.c` (computer
+  drivers), `sim.c` (one step of the race), `render.c`, `hud.c`, `audio.c`, `gfx.c` (the mesh
+  builder) and `net.h` / `net.c` (multiplayer).
+- **Deterministic race**: `sim_step()` runs at a fixed 120 Hz. It reads only the world and four
+  4-byte inputs (`kart_input_t`), and draws numbers only from the world's own generator. A driver
+  is anything that fills that input: the player, the computer, or another console over the
+  radio. Drawing goes between the last two steps.
+- **Tracks**: two so far, Redrock Run (desert, day) and Neon Rift (dusk). A track is a 4.1 km
+  loop with no seam, like Gorgewing's canyon: 128 chunks of 32 m, each with a floor, walls and
+  a neon mesh (tunnels) in two levels of detail. Its features are listed by chunk:
+  - **tunnels**: a 28 x 19 m tube with neon strips and frames, behind a flared mouth whose
+    portal closes the canyon;
+  - **hoops**: sets of 4 to 8, colours chasing through them; through one = 0.9 s of boost;
+  - **pod rows**;
+  - **laser gates**: three beams that take turns, never all three on at once;
+  - **blast doors** in tunnels: they open and close, and a kart that hits one bounces back
+    toward the gap;
+  - **arches**: fly under or over;
+  - **updraft vents**: they lift you.
+
+  Moving parts depend only on the race clock.
+- **Flight**: the stick steers (banking) and climbs or dives (Pitch: inverted swaps it). A is
+  the gas (R2 analog), L2 the air brake. Full gas is about 280 km/h, 60% of what a kart can do: a
+  boost hoop takes it to 70% (330 km/h), each further hoop in a row (within 3 s) 5% more, up to
+  95%, and the ion boost bonus to 100% (470 km/h).
+  Walls and ceilings scrape speed off; karts bump each other apart. Each of the four drivers
+  differs a little in acceleration, top speed and turning.
+- **Bonuses**: you hold up to three; L1 / R1 pick one, B, X or Y uses it (every upper face
+  button: pads label them differently), L2 (braking) + B uses it backwards. What a pod gives depends on your place: the leader gets mostly defences, the back of
+  the field the strong ones.
+
+  | Bonus | What it does |
+  |---|---|
+  | SEEKER | a homing pulse at the kart ahead; the hit kart spins |
+  | EMP MINE | dropped behind (or lobbed ahead); stalls the engine of whoever flies into it |
+  | AEGIS | a shield for 8 s that stops one hit |
+  | ION BOOST | 1.7 s of boost |
+  | MAGNET | pulls you toward the kart ahead and holds it back |
+  | FLARES | three bolts in a fan |
+  | GRAV WELL | a vortex that drags karts in and slows them |
+  | PHASE | for 3 s, pass through karts, doors, beams and shots |
+
+- **Computer drivers**:
+  - They follow a racing line, worked out once per track by pulling the centre line straight
+    between the walls.
+  - They bend that line for hoops, pods (while they have room for a bonus), the gaps between
+    laser beams, arches, tunnel mouths, doors (they brake if the gap will be shut when they get
+    there), mines and karts in the way.
+  - They use bonuses by simple rules.
+  - Levels: Easy, Normal and Hard. A light rubber band keeps the field together.
+- **Multiplayer over ESP-NOW** (`net.h` has the whole plan), on boards whose launcher has
+  ESP-NOW (0.39+, C6 firmware "-lx1"):
+  - **Lobby:** Multiplayer > Host race offers a race with the host's track, laps, level and
+    computer drivers (LEFT / RIGHT in the lobby: 0 to 3, filling the places left). Join race
+    lists the races heard; each player keeps their own driver (a taken one moves to the next).
+  - **The host runs the race**, every kart included, and broadcasts the whole world 15 times a
+    second (about 1 KB: one ESP-NOW v2 packet).
+  - **Clients don't wait for it**: they step the race themselves with their own controls at once,
+    keep their inputs by step, and on each snapshot take the host's world and replay their own
+    inputs up to now. The step is deterministic and the same code runs on every console, so the
+    replay lands where the host is: on the v1.x 7", the v3.2 7" and the Tab5 together a player's
+    own kart moved 0.00 m on average when corrected, the other karts under 1 m at most.
+  - **Inputs** go to the host every frame, each packet with the last 16 steps (a lost packet
+    costs nothing); a client runs its clock 3 steps ahead of the host so they arrive in time.
+  - **Pauses and dropouts:** a player quiet for 3 s (the pause menu, out of range) gets a
+    computer driver until they are back; after 20 s they are dropped. After the race, A takes
+    everyone back to the lobby for a rematch.
+- **HUD**:
+  - left bar: the bonuses held, the speed;
+  - right bar: place, lap, every kart's position on the lap, USE;
+  - top: the race clock, lap time and best lap;
+  - centre: countdown, messages, a warning when a seeker is after you;
+  - at the end: a results table.
+
+  Touch: drag in the view to steer (the gas is on while the finger is down); the left bar picks
+  the next bonus, USE fires it, the top-right corner pauses.
+- **Menus**: the title's menu has Race, Track, Driver, Rivals (0 to 3), Laps (1 to 5), Level,
+  Pitch and Multiplayer (host or join; only on boards with ESP-NOW). Pause has Resume, Restart, Sound, Show fps, Pitch, Quit race and Exit. Records (best lap,
+  best 3-lap race per track) are in `/sd/data/spacekarting/records.txt`.
+- **Sound**, synthesised in the game: the engine hum, the countdown, pick-ups, each bonus, hits,
+  hoops, scrapes and the finish.
+
+On the Guition 7" (v1.x chip), four karts, computer-flown races: 53.8 fps on average, 46 in the
+worst second. A frame: input and race steps 1.4 ms, scene 0.8 ms, the 3D render 14.4 ms
+(geometry 5.8 + rasterising 9.4), HUD 1.4 ms. The 7" with a v3.2 chip: 53.8 / 48.8. M5Stack
+Tab5: 49.6 / 44.9. Three consoles racing each other (7" v1.x hosting, 7" v3.2 and Tab5
+joining, plus a computer driver): the host 45-48 fps, the clients 45 (v3.2 7") and 38 (Tab5);
+a client's replays cost it 0.6-1 ms a frame.
+
+```bash
+python game/spacekarting/build.py       # -> build/spacekarting/spacekarting.papp
+```
+
+Arguments:
+- `auto`: the computer flies your kart too (no records; a new race starts after each one).
+- `race`: straight into a race.
+- Race settings: `track N`, `laps N`, `rivals N`, `level N`, `driver N`.
+- `secs N`: exit after N s.
+- `fps`, `nosound`.
+- Logging: `log` (the race's events), `keys` (the buttons pressed).
+- `icon`: a still for the icon.
+- Multiplayer: `host N` opens a lobby and starts when N players are in; `join` joins the first
+  race heard. With `auto` the computer flies every player: three boards race with no hands
+  (`host 3 auto laps 1` on one, `join auto` on the others).
+
+Each race logs a `perf` line.
+
 ---
 
 ## Quick start
@@ -661,6 +788,7 @@ game/
   driftrock                   Driftrock, rocks in space in 3D
   dustline                    Dustline, a rally stage against the clock
   gorgewing                   Gorgewing, a jet fighter run down a canyon
+  spacekarting                Space Karting, flying kart races (modules: see its sk.h)
 examples/
   papp/papp_common.py         shared PAPP build helper
   papp/demo                   the demo show
