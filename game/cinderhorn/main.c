@@ -15,8 +15,9 @@
  * levels of detail. The sea, the sky, the clouds and the far mountains are drawn
  * per row by the background function, so they cost no triangles.
  *
- * The frame is drawn at the display's own resolution by default (1024 x 600 on
- * the 7" board): Settings > Resolution has smaller sizes for a faster frame.
+ * The frame is 240 rows high by default, in the display's shape (408 x 240 on the
+ * 7" board): Settings > Resolution has 300 and 384 rows and the display's own size,
+ * sharper and slower.
  *
  * Creatures: GRUBS (fire or charge), BEETLES (armoured: fire bounces off, charge
  * them), BRUTES (too big to charge: two blasts of fire).
@@ -33,7 +34,7 @@
  *
  * Records and settings: /sd/data/cinderhorn/.
  * Arguments: `auto` = the computer plays (testing), `fps` = the frame rate,
- *            `level N`, `res N` (0 = the display's size .. 3 = half of it).
+ *            `level N`, `res N` (0 = the display's size, 1..3 = 384, 300, 240 rows).
  */
 #include "papp/papp.h"
 #include "e3d.h"
@@ -47,15 +48,17 @@
 PAPP_MANIFEST(.id = "michael.cinderhorn", .name = "Cinderhorn", .version = PAPP_APP_VERSION, .main_stack = 16384);
 
 /* ── Frame size ──────────────────────────────────────────────────────────────
- * k_res[0] is the display's own size; the others are 4/5, 5/8 and 1/2 of it. */
+ * k_res[0] is the display's own size; the others are 384, 300 and 240 rows high in
+ * the display's shape (240: 408 x 240 on a 1024 x 600 panel). The frame time follows
+ * the pixel count, so the smallest is the default. */
 #define WMAX 1920
 #define HMAX 1200
 #define NRES 4
 static int k_res[NRES][2];
 static char k_res_name_buf[NRES][48];
 static const char *k_res_name[NRES];
-static int g_res = 0;
-static int g_w = 1024, g_h = 600;
+static int g_res = 3;
+static int g_w = 408, g_h = 240;
 #define W g_w
 #define H g_h
 #define DEG (180.f / (float)M_PI)
@@ -68,15 +71,11 @@ static void res_init(int nw, int nh)
         nw = 1024;
         nh = 600;
     }
-    static const int num[NRES] = { 8, 32, 5, 4 }, den[NRES] = { 8, 40, 8, 8 };
+    static const int rows[NRES] = { 0, 384, 300, 240 };
     for (int i = 0; i < NRES; i++) {
-        int w = (nw * num[i] / den[i]) & ~7, h = (nh * num[i] / den[i]) & ~1;
-        w = w < 9999 ? w : 9999;
-        h = h < 9999 ? h : 9999;
-        if (i == 0) {
-            w = nw & ~7;
-            h = nh & ~1;
-        }
+        int h = i == 0 || rows[i] > nh ? nh : rows[i];
+        int w = (h * nw / nh) & ~7;
+        h &= ~1;
         k_res[i][0] = w;
         k_res[i][1] = h;
         snprintf(k_res_name_buf[i], sizeof(k_res_name_buf[i]), "%d x %d%s", w, h,
@@ -3050,9 +3049,9 @@ static void view_adapt(float fps)
 {
     if (fps <= 0)
         return;
-    if (fps < 24.f)
+    if (fps < 50.f)
         g_view = fmaxf(VIEW_MIN, g_view - 15.f);
-    else if (fps > 34.f)
+    else if (fps > 58.f)
         g_view = fminf(VIEW_MAX, g_view + 8.f);
 }
 
@@ -3380,9 +3379,9 @@ static void apply_look(e3d_t *e)
     par->specular = 0.18f;
     par->shininess = 12.f;
     par->shadows = false;
-    par->fog_density = g_look->fog_density;
-    par->fog_rgb565 = rgb565(g_look->fog);
-    par->fog_keep_bg = true;
+    /* no engine fog: it costs about 40 cycles for every pixel with something on it (3 ms a
+     * frame here); the sky and the sea are hazed by the background rows */
+    par->fog_density = 0.f;
     make_background();
 }
 
