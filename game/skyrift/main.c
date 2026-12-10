@@ -31,7 +31,7 @@
  *
  * Arguments: `auto` = the computer flies your ship too (testing),
  *            `fps` = show the frame rate, `track N`, `class N`, `laps N`,
- *            `res N` = frame size 0..3 (400x240, 480x288, 560x336, 640x384; also in Settings).
+ *            `res N` = frame size 0..3 (400x240 (default), 480x288, 560x336, 640x384; also in Settings).
  */
 #include "papp/papp.h"
 #include "e3d.h"
@@ -50,8 +50,8 @@ PAPP_MANIFEST(.id = "michael.skyrift", .name = "Skyrift", .version = PAPP_APP_VE
 static const int k_res[][2] = { { 400, 240 }, { 480, 288 }, { 560, 336 }, { 640, 384 } };
 static const char *const k_res_name[] = { "400 x 240 (fastest)", "480 x 288", "560 x 336", "640 x 384 (slowest)" };
 #define NRES ((int)(sizeof(k_res) / sizeof(k_res[0])))
-static int g_res = 1;
-static int g_w = 480, g_h = 288;
+static int g_res = 0;
+static int g_w = 400, g_h = 240;
 #define W g_w
 #define H g_h
 #define DEG (180.f / (float)M_PI)
@@ -1424,8 +1424,9 @@ static const class_t *g_cl = &k_class[1];
 #define SPEED_KMH 5.6f       /* m/s to the km/h on the speedo (it is the future) */
 #define SHIP_HALF 1.25f      /* half width, for the walls */
 #define HOVER     0.95f
-#define SHIP_HI_DIST 70.f    /* the detailed ship model within this distance of the camera */
-#define NEAR_TRACK   90.f    /* the track in full detail (a section every 2 m) this near, every 8 m beyond */
+#define SHIP_HI_DIST 35.f    /* the detailed ship model within this distance of the camera */
+#define NEAR_TRACK   50.f    /* the track in full detail (a section every 2 m) this near, every 8 m beyond */
+#define SCEN_VIEW   220.f    /* buildings, pylons and arches this near (the sky's skyline beyond) */
 
 /* ── Ships ─────────────────────────────────────────────────────────────── */
 enum { WPN_NONE, WPN_ROCKET, WPN_MINES, WPN_TURBO, WPN_SHIELD, NWPN };
@@ -2589,9 +2590,9 @@ static void view_adapt(float fps)
 {
     if (fps <= 0)
         return;
-    if (fps < 40.f)
+    if (fps < 55.f)
         g_view = fmaxf(280.f, g_view - 20.f);
-    else if (fps > 52.f)
+    else if (fps > 59.f)
         g_view = fminf(520.f, g_view + 10.f);
 }
 
@@ -2683,9 +2684,11 @@ static void draw_scene(e3d_t *e)
             draw_obj(e, k->road[lod], &id, -1, E3D_NO_SHADOW);
             draw_obj(e, k->rneon[lod], &id, -1, E3D_UNLIT | E3D_NO_SHADOW);
         }
-        if (k->scen && in_view(k->scen->center, k->scen->radius, g_view + 40.f, cp, fwd, right, tanx))
-            draw_obj(e, k->scen, &id, -1, E3D_NO_SHADOW);
-        if (k->sneon && in_view(k->sneon->center, k->sneon->radius, g_view + 40.f, cp, fwd, right, tanx))
+        /* the city is big boxes, many behind each other: drawn near, the sky's skyline beyond */
+        float sv = fminf(SCEN_VIEW, g_view);
+        if (k->scen && in_view(k->scen->center, k->scen->radius, sv, cp, fwd, right, tanx))
+            draw_obj(e, k->scen, &id, -1, E3D_NO_SHADOW | E3D_FLAT);   /* boxes: flat looks the same */
+        if (k->sneon && in_view(k->sneon->center, k->sneon->radius, sv, cp, fwd, right, tanx))
             draw_obj(e, k->sneon, &id, -1, E3D_UNLIT | E3D_NO_SHADOW);
     }
     /* the start gantry and its lights */
@@ -3014,9 +3017,9 @@ static void apply_look(e3d_t *e)
     par->specular = 0.45f;
     par->shininess = 16.f;
     par->shadows = false;
-    par->fog_density = g_td->fog_density;
-    par->fog_rgb565 = rgb565(g_td->fog);
-    par->fog_keep_bg = true;
+    /* no engine fog: it costs about 40 cycles for every pixel with something on it (5 ms a
+     * frame here); the sky and the ground below are hazed by the background rows */
+    par->fog_density = 0.f;
 }
 
 static bool track_build(void)
