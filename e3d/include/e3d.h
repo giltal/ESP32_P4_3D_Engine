@@ -151,6 +151,8 @@ typedef struct {
     bool  shadows;
     bool  fog_keep_bg;            /* true: pixels nothing was drawn on (a painted sky) keep their
                                      colours; false (default): they get all fog */
+    bool  dither;                 /* true: smooth shading keeps its in-between shades in RGB565
+                                     through a fixed 4x4 pattern instead of bands; false (default) */
 } e3d_params;
 
 typedef struct e3d e3d_t;
@@ -166,6 +168,24 @@ e3d_params *e3d_params_get(e3d_t *e);
 void e3d_camera_move(e3d_t *e, float dx, float dy, float dz, float dheading, float dpitch, float dtilt);
 /* Lens: pixels per unit at depth 1 (the original: width / 42.44 * 35). */
 void e3d_set_focal(e3d_t *e, float f);
+/* Draw at percent (25..100) of the target size and stretch it to the target when copying
+ * out; the lens follows, so the picture keeps its framing. Call between frames. */
+void e3d_set_render_scale(e3d_t *e, int percent);
+int  e3d_render_scale(const e3d_t *e);
+
+/* Quality. STANDARD (default) is the full picture. FAST trades looks for speed, for games
+ * to offer as a "High FPS" setting the player can switch at any time between frames:
+ *   - render scale E3D_FAST_SCALE (67%): the 3D view is drawn smaller and stretched;
+ *     what the game draws on the target after e3d_end (HUD, text) stays sharp
+ *   - flat shading on every lit object (E3D_FLAT): one colour per triangle
+ *   - no fog; with fog_keep_bg false, empty pixels get the fog colour instead
+ * Shadows, the light glow and the game's own detail (view distance, LOD, particles) are
+ * left to the game: read e3d_quality() to cut them too. Setting a quality sets the render
+ * scale; call e3d_set_render_scale after it to use another one. See docs/HIGH_FPS_MODE.md. */
+typedef enum { E3D_QUALITY_STANDARD, E3D_QUALITY_FAST } e3d_quality_t;
+#define E3D_FAST_SCALE 67
+void          e3d_set_quality(e3d_t *e, e3d_quality_t q);
+e3d_quality_t e3d_quality(const e3d_t *e);
 /* A width x height RGB565 image copied under each frame, or NULL for clear_rgb565. */
 void e3d_set_background(e3d_t *e, const uint16_t *img);
 /* Or a function that fills row y (w pixels) of the background; it writes into
@@ -182,6 +202,14 @@ void e3d_end(e3d_t *e);
 typedef struct {
     int objects, tris_in, tris_drawn, shadow_tris;
     int t_geom_us, t_raster_us;
+    /* where the frame's memory is: the primitives' chunks used, how many of them in internal
+     * SRAM (the rest in PSRAM, several times slower to write and read back), and the tile
+     * buffers that had to go to PSRAM */
+    int prim_chunks, prim_chunks_sram, tile_bufs_psram;
+    /* where the geometry goes, CPU time added over both cores: all of drawing the objects,
+     * and of it the planar shadows, transforming the vertices and lighting them; the rest
+     * is building and clipping the triangles */
+    int t_geo_work_us, t_geo_shadow_us, t_geo_xform_us, t_geo_light_us;
 } e3d_stats;
 const e3d_stats *e3d_get_stats(e3d_t *e);
 

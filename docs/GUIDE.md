@@ -444,6 +444,7 @@ e3d_params *p = e3d_params_get(e);
 | `fog_rgb565` | grey | the colour of the fog |
 | `fog_keep_bg` | false | true: pixels nothing was drawn on (a painted sky from the background row function) keep their colours instead of turning all fog |
 | `clear_rgb565` | black | the background when there is no image and no row function |
+| `dither` | false | true: smooth shading keeps its in-between shades through a fixed 4x4 pattern instead of RGB565's colour bands (about 1.5 ms of raster a frame for a large shaded sphere at 400x240) |
 
 Lighting is computed in view space, once per unique corner normal per object, in 16-bit
 fixed point with PIE. Two kinds of object fall back to a slower float path:
@@ -533,6 +534,22 @@ Pass `NULL` to either call to go back to the clear colour.
   - It draws 5x7 characters: A-Z, 0-9, and `. : - / % +` and space. Lower case is drawn
     as upper case.
   - It writes straight into the frame.
+- **Sprites** (`#include "e3d_sprite.h"`): 2D pictures drawn after `e3d_end`, for a HUD,
+  a menu or a title screen.
+  - Four formats: `E3D_SPRITE_MONO` (1 bit a pixel, two colours or one and
+    transparency), `E3D_SPRITE_PAL8` (256 colours), `E3D_SPRITE_RGB565`, and
+    `E3D_SPRITE_RGB565A8` (RGB565 with 8 bits of alpha, blended over the frame).
+  - Make them on a computer with `tools/make_sprite.py`, from a PNG with or without
+    alpha: `python tools/make_sprite.py kart.png -o kart.h` for a C header, `-o kart.e3ds`
+    for a file to load from the SD card. It picks the format from the picture unless
+    `--format mono|pal8|rgb565|rgba` says otherwise; `--preview out.png` shows the sprite
+    as the panel will draw it. It needs Pillow.
+  - `e3d_sprite_from_blob(&s, data, size)` points a sprite into the bytes, header or
+    file: nothing is copied, so the bytes must outlive the sprite.
+  - `e3d_sprite_draw(px, stride, w, h, x, y, &s)` draws it, clipped to the frame;
+    `e3d_sprite_draw_tinted` draws a MONO sprite in any colour (one icon or font sheet,
+    many colours); `e3d_sprite_draw_part` draws a rectangle of it (a sprite sheet's frame).
+  - Sprites were contributed by Mallow (youkorr).
 
 ---
 
@@ -686,6 +703,18 @@ How the time splits:
   copying each finished band from SRAM to the PSRAM frame. The copy costs about as much
   as drawing a band.
 
+**High FPS mode:** `e3d_set_quality(e, E3D_QUALITY_FAST)` draws at 67% of the frame size,
+stretched back, with no fog and flat shading; `E3D_QUALITY_STANDARD` returns to the full
+picture. It can be switched between frames, so a game can offer both in its pause menu.
+`e3d_set_render_scale(e, percent)` sets the size on its own. See
+[HIGH_FPS_MODE.md](HIGH_FPS_MODE.md) for what each step costs and gains.
+
+`e3d_get_stats()` tells where the frame went: `t_geom_us` and `t_raster_us` (wall time);
+`t_geo_work_us`, and of it `t_geo_shadow_us`, `t_geo_xform_us` and `t_geo_light_us` (CPU
+time over both cores); `prim_chunks` and `prim_chunks_sram` (how many of the frame's
+primitive chunks fitted in internal SRAM; the rest are in slower PSRAM); and
+`tile_bufs_psram` (tile buffers that had to go to PSRAM at `e3d_create`).
+
 The floor is drawn like any other triangles. A floor of n x n tiles is 2n² triangles, and
 each tile is set up again for every band it touches. Keep n modest: 12 to 24.
 
@@ -803,6 +832,10 @@ e3d_light  *e3d_light_get(e3d_t *e);
 e3d_params *e3d_params_get(e3d_t *e);
 void        e3d_camera_move(e3d_t *e, float dx, float dy, float dz, float dh, float dp, float dt);
 void        e3d_set_focal(e3d_t *e, float f);
+void        e3d_set_quality(e3d_t *e, e3d_quality_t q);     /* E3D_QUALITY_STANDARD / _FAST */
+e3d_quality_t e3d_quality(const e3d_t *e);
+void        e3d_set_render_scale(e3d_t *e, int percent);
+int         e3d_render_scale(const e3d_t *e);
 void        e3d_set_background(e3d_t *e, const uint16_t *img);
 void        e3d_set_background_rows(e3d_t *e, e3d_row_fn fn, void *ctx);
 
@@ -816,4 +849,12 @@ const e3d_stats *e3d_get_stats(e3d_t *e);
 /* overlay text */
 void e3d_text(uint16_t *pixels, int stride, int w, int h, int x, int y, const char *s,
               uint16_t color, int scale);
+
+/* sprites (e3d_sprite.h) */
+bool e3d_sprite_from_blob(e3d_sprite *s, const void *blob, size_t n);
+void e3d_sprite_draw(uint16_t *pixels, int stride, int w, int h, int x, int y, const e3d_sprite *s);
+void e3d_sprite_draw_tinted(uint16_t *pixels, int stride, int w, int h, int x, int y,
+                            const e3d_sprite *s, uint16_t color);
+void e3d_sprite_draw_part(uint16_t *pixels, int stride, int w, int h, int x, int y,
+                          const e3d_sprite *s, int sx, int sy, int sw, int sh);
 ```

@@ -86,7 +86,9 @@ typedef struct {
     uint16_t *c;
     int32_t *z;                    /* 1/x in 2.30, 0 = nothing */
     uint8_t *s;                    /* stencil: 1 floor, 2 shadowed floor */
+    uint16_t *line;                /* render scale: one row stretched to the target width */
     int y0, y1;
+    int in_psram;                  /* buffers that went to PSRAM, for e3d_stats */
 } tile_t;
 
 typedef struct {
@@ -124,6 +126,7 @@ typedef struct {
     int nnorm_cap;
     uint32_t tag;
     int tris_drawn, shadow_tris;
+    int32_t t_work, t_shadow, t_xform, t_light;   /* us this frame, for e3d_stats */
 } geo_t;
 
 /* an object recorded by e3d_draw, drawn in e3d_end */
@@ -133,8 +136,13 @@ typedef struct {
 } job_t;
 
 struct e3d {
-    int w, h;
-    float gb;                      /* the guard band, GB */
+    int w, h;                      /* the size drawn: the target scaled by the render scale */
+    int w0, h0;                    /* the target's size */
+    float gb;                      /* the guard band, GB (for the target's size: enough at any scale) */
+    float focal0;                  /* the lens at the target's size */
+    uint16_t *xmap;                /* target column -> drawn column */
+    int scale;                     /* render scale, percent */
+    e3d_quality_t quality;
     uint16_t *fb;
     int stride;
     const uint16_t *bg;
@@ -154,7 +162,8 @@ struct e3d {
     int next_job;                  /* the next job to take, shared by the threads */
     int next_band;                 /* and the next band to draw */
     int task;                      /* what the worker does on go: 0 geometry, 1 raster */
-    int nbands;
+    int nbands;                    /* bands drawn this frame */
+    int nbands0;                   /* bands the bins were made for (the target's height) */
     tile_t tile[2];
     e3d_stats st, st_frame;
     int64_t t0;
@@ -204,11 +213,13 @@ static int worker_main(void *arg)
 /* A tile buffer in internal SRAM while that leaves DMA_RESERVE of it, else in PSRAM (slower):
  * with too little left the SD card can't read or write (a launcher with Bluetooth up has
  * ~150 KB free; two 320-wide tiles are 72 KB) */
-static void *tile_buf(size_t n)
+static void *tile_buf(size_t n, int *in_psram)
 {
 #ifndef E3D_HOST
-    if (e3d_port_dma_free() < DMA_RESERVE + n + 1024)
+    if (e3d_port_dma_free() < DMA_RESERVE + n + 1024) {
+        ++*in_psram;
         return e3d_port_ext_alloc(n);
+    }
 #endif
     return alloc_fast(n);
 }
@@ -216,10 +227,11 @@ static void *tile_buf(size_t n)
 static bool tile_alloc(tile_t *t, int w)
 {
     size_t n = (size_t)w * TILE_H;
-    t->c = tile_buf(n * sizeof(uint16_t));
-    t->z = tile_buf(n * sizeof(int32_t));
-    t->s = tile_buf(n);
-    return t->c && t->z && t->s;
+    t->c = tile_buf(n * sizeof(uint16_t), &t->in_psram);
+    t->z = tile_buf(n * sizeof(int32_t), &t->in_psram);
+    t->s = tile_buf(n, &t->in_psram);
+    t->line = tile_buf((size_t)w * sizeof(uint16_t), &t->in_psram);
+    return t->c && t->z && t->s && t->line;
 }
 
 static void tile_free(tile_t *t)
@@ -227,6 +239,7 @@ static void tile_free(tile_t *t)
     if (t->c) free_fast(t->c);
     if (t->z) free_fast(t->z);
     if (t->s) free_fast(t->s);
+    if (t->line) free_fast(t->line);
     memset(t, 0, sizeof(*t));
 }
 
@@ -235,24 +248,26 @@ e3d_t *e3d_create(int width, int height, int threads)
     e3d_t *e = calloc(1, sizeof(*e));
     if (!e)
         return NULL;
-    e->w = width;
-    e->h = height;
+    e->w = e->w0 = width;
+    e->h = e->h0 = height;
     {
         int half = (width > height ? width : height) / 2;
         e->gb = half + 1800 < 2040 ? 1800.f : (float)(2040 - half);
     }
-    e->nbands = (height + TILE_H - 1) / TILE_H;
+    e->xmap = calloc((size_t)width, sizeof(uint16_t));
+    e->nbands = e->nbands0 = (height + TILE_H - 1) / TILE_H;
     e->geo[0].bins = calloc((size_t)e->nbands * NLAYERS, sizeof(bin_t));
     e->geo[1].bins = calloc((size_t)e->nbands * NLAYERS, sizeof(bin_t));
-    if (!e->geo[0].bins || !e->geo[1].bins || !tile_alloc(&e->tile[0], width)) {
+    if (!e->xmap || !e->geo[0].bins || !e->geo[1].bins || !tile_alloc(&e->tile[0], width)) {
         e3d_destroy(e);
         return NULL;
     }
-    e->focal = (float)width / 42.44f * 35.f;
+    e->focal = e->focal0 = (float)width / 42.44f * 35.f;
+    e->scale = 100;
     e->par = (e3d_params){
         .ambient = 0.35f, .diffuse = 0.95f, .specular = 0.85f, .shininess = 24.f,
         .shadow_y = 1.f, .shadow_dark = 0.45f, .fog_density = 0.f,
-        .fog_rgb565 = 0xA514, .clear_rgb565 = 0, .shadows = true,
+        .fog_rgb565 = 0xA514, .clear_rgb565 = 0, .shadows = true, .dither = false,
     };
     e->light = (e3d_light){ .pos = { 0, 1000, 0 }, .r = 240, .g = 240, .b = 220 };
     for (int i = 0; i <= 256; i++)   /* fog factor for depth * density * 32 = i */
@@ -302,7 +317,7 @@ void e3d_destroy(e3d_t *e)
         }
         free(g->pool);
         if (g->bins)
-            for (int i = 0; i < e->nbands * NLAYERS; i++)
+            for (int i = 0; i < e->nbands0 * NLAYERS; i++)
                 if (g->bins[i].i)
                     free_fast(g->bins[i].i);
         free(g->bins);
@@ -312,13 +327,45 @@ void e3d_destroy(e3d_t *e)
     free(e->jobs);
     tile_free(&e->tile[0]);
     tile_free(&e->tile[1]);
+    free(e->xmap);
     free(e);
 }
 
 e3d_camera *e3d_cam(e3d_t *e) { return &e->cam; }
 e3d_light *e3d_light_get(e3d_t *e) { return &e->light; }
 e3d_params *e3d_params_get(e3d_t *e) { return &e->par; }
-void e3d_set_focal(e3d_t *e, float f) { e->focal = f; }
+void e3d_set_focal(e3d_t *e, float f)
+{
+    e->focal0 = f;
+    e->focal = f * (float)e->w / (float)e->w0;
+}
+
+void e3d_set_render_scale(e3d_t *e, int percent)
+{
+    if (percent > 100) percent = 100;
+    if (percent < 25) percent = 25;
+    e->w = (e->w0 * percent + 50) / 100;
+    e->h = (e->h0 * percent + 50) / 100;
+    e->nbands = (e->h + TILE_H - 1) / TILE_H;
+    e->focal = e->focal0 * (float)e->w / (float)e->w0;
+    e->scale = percent;
+    for (int x = 0; x < e->w0; x++)
+        e->xmap[x] = (uint16_t)(x * e->w / e->w0);
+}
+int e3d_render_scale(const e3d_t *e) { return e->scale; }
+
+void e3d_set_quality(e3d_t *e, e3d_quality_t q)
+{
+    e->quality = q == E3D_QUALITY_FAST ? E3D_QUALITY_FAST : E3D_QUALITY_STANDARD;
+    e3d_set_render_scale(e, e->quality == E3D_QUALITY_FAST ? E3D_FAST_SCALE : 100);
+}
+e3d_quality_t e3d_quality(const e3d_t *e) { return e->quality; }
+
+/* fog is left out in fast mode */
+static inline bool fog_on(const e3d_t *e)
+{
+    return e->par.fog_density > 0.f && e->quality != E3D_QUALITY_FAST;
+}
 void e3d_set_background(e3d_t *e, const uint16_t *img) { e->bg = img; e->bg_fn = NULL; }
 void e3d_set_background_rows(e3d_t *e, e3d_row_fn fn, void *ctx) { e->bg_fn = fn; e->bg_ctx = ctx; e->bg = NULL; }
 const e3d_stats *e3d_get_stats(e3d_t *e) { return &e->st; }
@@ -438,6 +485,7 @@ void e3d_begin(e3d_t *e, uint16_t *pixels, int stride)
         for (int i = 0; i < NLAYERS; i++)
             e->geo[k].list[i].n = 0;
         e->geo[k].tris_drawn = e->geo[k].shadow_tris = 0;
+        e->geo[k].t_work = e->geo[k].t_shadow = e->geo[k].t_xform = e->geo[k].t_light = 0;
         for (int i = 0; i < e->nbands * NLAYERS; i++)
             e->geo[k].bins[i].n = 0;
     }
@@ -1252,19 +1300,24 @@ E3D_FAST static void draw_object(e3d_t *e, geo_t *g, const job_t *j)
     if (!ensure_scratch(g, mesh->nverts, mesh->nnorm))
         return;
 
-    if (shadow)
+    if (shadow) {
+        int64_t ts = now_us();
         draw_shadow(e, g, o);
+        g->t_shadow += (int32_t)(now_us() - ts);
+    }
     if (!visible)
         return;
     e3d_mat mv = e->view;
     e3d_mul(&mv, &o->m);
+    int64_t tx = now_us();
     xform_verts(e, g, &mv, (const float (*)[3])mesh->pos, mesh->nverts);
+    g->t_xform += (int32_t)(now_us() - tx);
 
     /* lit in view space (the view is a rotation, so normals turn with it) */
     float nm[3][3];
     normal_matrix(&mv, nm);
     bool two_sided = (o->flags & E3D_DOUBLE_SIDED) || floor;
-    bool flat = (o->flags & E3D_FLAT) != 0;
+    bool flat = (o->flags & E3D_FLAT) || e->quality == E3D_QUALITY_FAST;   /* fast mode: flat */
     bool unlit = (o->flags & E3D_UNLIT) != 0;
     bool wire = (o->flags & E3D_WIRE) != 0;
     int layer = floor ? L_FLOOR : L_OPAQUE;
@@ -1273,7 +1326,9 @@ E3D_FAST static void draw_object(e3d_t *e, geo_t *g, const job_t *j)
     uint32_t tag = ++g->tag ? g->tag : ++g->tag;   /* lit-corner cache of this draw */
     int16_t K[16] __attribute__((aligned(16)));
     bool back = wire || (o->flags & E3D_DOUBLE_SIDED);   /* back faces drawn often enough to batch */
+    int64_t tli = now_us();
     bool batch = !unlit && !flat && light_object(e, g, mesh, nm, K, back);
+    g->t_light += (int32_t)(now_us() - tli);
     int np = (mesh->nnorm + 7) & ~7;
 
     const uint8_t *cl = g->clip;
@@ -1430,6 +1485,36 @@ static inline uint16_t pack565(int32_t r, int32_t g, int32_t b)
     return (uint16_t)(((r >> 8) & 0xF800) | ((g >> 13) & 0x07E0) | (b >> 19));
 }
 
+/* Ordered dithering (e3d_params.dither): RGB565 drops 3 bits of red and blue and 2 of
+ * green, so a smooth shade falls into steps of 8 and 4. A 4x4 Bayer threshold, added in
+ * 16.16 before the cut, spreads each in-between shade over neighbouring pixels. Fixed in
+ * screen space, so a still picture stays still. (After Mallow's K60E work.) */
+static const uint8_t k_bayer4[4][4] = { { 0, 8, 2, 10 }, { 12, 4, 14, 6 }, { 3, 11, 1, 9 }, { 15, 7, 13, 5 } };
+
+/* t 0..15: up to 7.5 of a red or blue step of 8, 3.75 of a green step of 4; no clamp */
+static inline uint16_t pack565_dn(int32_t r, int32_t g, int32_t b, int32_t t)
+{
+    return pack565(r + (t << 15), g + (t << 14), b + (t << 15));
+}
+
+static inline uint16_t pack565_d(int32_t r, int32_t g, int32_t b, int32_t t)
+{
+    r += t << 15;
+    g += t << 14;
+    b += t << 15;
+    r = r > C_MAX ? C_MAX : r;
+    g = g > C_MAX ? C_MAX : g;
+    b = b > C_MAX ? C_MAX : b;
+    return pack565(r, g, b);
+}
+
+/* a span's channel from c by d for n pixels stays where a dither step cannot carry it past 255 */
+static inline bool span_room(int32_t c, int32_t d, int n)
+{
+    int32_t end = c + d * (n - 1), top = c > end ? c : end;
+    return top <= C_MAX - (8 << 16);
+}
+
 static inline int32_t fx16(float v)   /* to 16.16, kept in range */
 {
     return (int32_t)(v < -32000.f ? -32000.f * 65536.f : v > 32000.f ? 32000.f * 65536.f : v * 65536.f);
@@ -1549,6 +1634,21 @@ E3D_FAST static void raster_tri(const e3d_t *e, const prim_t *p, tile_t *tl)
 #undef GRADS
     int32_t dr = (int32_t)drdx, dg = (int32_t)dgdx, db = (int32_t)dbdx;
     float rr = r0 + drdy * (py - y0), gr = g0 + dgdy * (py - y0), br = b0 + dbdy * (py - y0);
+    /* Every pixel centre a span takes is inside the triangle, so its colours lie between the
+     * corners'. With the corners clear of 0 and of the top by a margin, and no gradient so steep
+     * that rounding could carry a colour out, nothing needs clamping: decided once here instead
+     * of three clamps on every row. (Mallow's K60E colour shortcut.) */
+    int lo = 255, hi = 0;
+    for (int k = 0; k < 3; k++) {
+        int a = p->r[k], b = p->g[k], c = p->b[k];
+        lo = a < lo ? a : lo; lo = b < lo ? b : lo; lo = c < lo ? c : lo;
+        hi = a > hi ? a : hi; hi = b > hi ? b : hi; hi = c > hi ? c : hi;
+    }
+    const float steep = 512.f * 65536.f;
+    bool dither = e->par.dither;
+    bool tame = lo >= 2 && fabsf(drdx) < steep && fabsf(dgdx) < steep && fabsf(dbdx) < steep &&
+                fabsf(drdy) < steep && fabsf(dgdy) < steep && fabsf(dbdy) < steep &&
+                hi <= (dither ? 255 - 8 - 2 : 255 - 2);   /* a dither step up to 7.5, 2 for rounding */
 
     for (int y = ys; y < ye; y++, xa += dxa, xb += dxb, row0 += W, wr += dwdy, rr += drdy, gr += dgdy, br += dbdy) {
         ROW_SPAN();
@@ -1560,9 +1660,49 @@ E3D_FAST static void raster_tri(const e3d_t *e, const prim_t *p, tile_t *tl)
         float dx = (float)xs + 0.5f - x0;
         int32_t w = (int32_t)(wr + dwdx * dx);
         int32_t cr, cg, cb, sr, sg, sb2;
-        span_c(rr + drdx * dx, dr, n, &cr, &sr);
-        span_c(gr + dgdx * dx, dg, n, &cg, &sg);
-        span_c(br + dbdx * dx, db, n, &cb, &sb2);
+        if (tame) {
+            cr = (int32_t)(rr + drdx * dx);
+            cg = (int32_t)(gr + dgdx * dx);
+            cb = (int32_t)(br + dbdx * dx);
+            sr = dr;
+            sg = dg;
+            sb2 = db;
+        } else {
+            span_c(rr + drdx * dx, dr, n, &cr, &sr);
+            span_c(gr + dgdx * dx, dg, n, &cg, &sg);
+            span_c(br + dbdx * dx, db, n, &cb, &sb2);
+        }
+        if (dither) {
+            const uint8_t *bt = k_bayer4[y & 3];
+            bool room = tame || (span_room(cr, sr, n) && span_room(cg, sg, n) && span_room(cb, sb2, n));
+            if (mode == M_FLOOR) {   /* the floor is drawn first: no depth test */
+                uint8_t *sb = tl->s + row0 + xs;
+                memset(sb, 1, (size_t)n);
+                if (room)
+                    for (int i = 0; i < n; i++, w += dw, cr += sr, cg += sg, cb += sb2) {
+                        zb[i] = w;
+                        fb[i] = pack565_dn(cr, cg, cb, bt[(xs + i) & 3]);
+                    }
+                else
+                    for (int i = 0; i < n; i++, w += dw, cr += sr, cg += sg, cb += sb2) {
+                        zb[i] = w;
+                        fb[i] = pack565_d(cr, cg, cb, bt[(xs + i) & 3]);
+                    }
+            } else if (room) {
+                for (int i = 0; i < n; i++, w += dw, cr += sr, cg += sg, cb += sb2)
+                    if (w > zb[i]) {
+                        zb[i] = w;
+                        fb[i] = pack565_dn(cr, cg, cb, bt[(xs + i) & 3]);
+                    }
+            } else {
+                for (int i = 0; i < n; i++, w += dw, cr += sr, cg += sg, cb += sb2)
+                    if (w > zb[i]) {
+                        zb[i] = w;
+                        fb[i] = pack565_d(cr, cg, cb, bt[(xs + i) & 3]);
+                    }
+            }
+            continue;
+        }
         if (mode == M_FLOOR) {
             uint8_t *sb = tl->s + row0 + xs;
             for (int i = 0; i < n; i++, w += dw, cr += sr, cg += sg, cb += sb2) {
@@ -1733,11 +1873,21 @@ E3D_FAST static void raster_band(e3d_t *e, tile_t *tl, int band)
     tl->y1 = y1;
     if (e->bg_fn) {
         for (int y = y0; y < y1; y++)
-            e->bg_fn(tl->c + (y - y0) * W, y, W, e->bg_ctx);
-    } else if (e->bg) {
+            e->bg_fn(tl->c + (y - y0) * W, y * e->h0 / e->h, W, e->bg_ctx);
+    } else if (e->bg && W == e->w0 && e->h == e->h0) {
         copy_block(tl->c, e->bg + y0 * W, sizeof(uint16_t) * (size_t)n);
+    } else if (e->bg) {
+        for (int y = y0; y < y1; y++) {   /* render scale: sample the full-size image */
+            const uint16_t *src = e->bg + (y * e->h0 / e->h) * e->w0;
+            uint16_t *dst = tl->c + (y - y0) * W;
+            for (int x = 0; x < W; x++)
+                dst[x] = src[x * e->w0 / W];
+        }
     } else {
-        fill32(tl->c, e->par.clear_rgb565 * 0x10001u, sizeof(uint16_t) * (size_t)n);
+        /* fog left out (fast mode) on a sky that would be all fog: clear to the fog colour */
+        uint16_t c = e->par.fog_density > 0.f && !fog_on(e) && !e->par.fog_keep_bg ? e->par.fog_rgb565
+                                                                                   : e->par.clear_rgb565;
+        fill32(tl->c, c * 0x10001u, sizeof(uint16_t) * (size_t)n);
     }
     fill32(tl->z, 0, sizeof(int32_t) * (size_t)n);
     fill32(tl->s, 0, (size_t)n);
@@ -1755,9 +1905,25 @@ E3D_FAST static void raster_band(e3d_t *e, tile_t *tl, int band)
                     raster_tri(e, p, tl);
             }
         }
-    if (e->par.fog_density > 0.f)
+    if (fog_on(e))
         fog_tile(e, tl);
-    if (e->stride == W) {
+    if (e->w != e->w0 || e->h != e->h0) {
+        /* render scale: stretch each drawn row to the target's width, then write it to every
+         * target row that shows it */
+        int W0 = e->w0, H0 = e->h0, H = e->h;
+        const uint16_t *xm = e->xmap;
+        for (int y = y0; y < y1; y++) {
+            int ya = (y * H0 + H - 1) / H, yb = ((y + 1) * H0 + H - 1) / H;
+            if (ya >= yb)
+                continue;
+            const uint16_t *src = tl->c + (y - y0) * W;
+            uint16_t *ln = tl->line;
+            for (int x = 0; x < W0; x++)
+                ln[x] = src[xm[x]];
+            for (int yy = ya; yy < yb; yy++)
+                copy_block(e->fb + yy * e->stride, ln, sizeof(uint16_t) * (size_t)W0);
+        }
+    } else if (e->stride == W) {
         copy_block(e->fb + y0 * W, tl->c, sizeof(uint16_t) * (size_t)n);
     } else {
         for (int y = y0; y < y1; y++)
@@ -1783,7 +1949,9 @@ static void geo_run(e3d_t *e, int tid)
         int i = __atomic_fetch_add(&e->next_job, 1, __ATOMIC_RELAXED);
         if (i >= e->njobs)
             break;
+        int64_t tw = now_us();
         draw_object(e, g, &e->jobs[i]);
+        g->t_work += (int32_t)(now_us() - tw);
     }
 }
 
@@ -1817,14 +1985,22 @@ void e3d_end(e3d_t *e)
     run(e, 0);
     int64_t t1 = now_us();
     e->next_band = 0;
-    if (e->par.fog_density > 0.f)
+    if (fog_on(e))
         fog_table(e);
     run(e, 1);
     int64_t t2 = now_us();
     for (int k = 0; k < 2; k++) {
-        e->st_frame.tris_drawn += e->geo[k].tris_drawn;
-        e->st_frame.shadow_tris += e->geo[k].shadow_tris;
+        const geo_t *g = &e->geo[k];
+        e->st_frame.tris_drawn += g->tris_drawn;
+        e->st_frame.shadow_tris += g->shadow_tris;
+        e->st_frame.prim_chunks += g->pool_used;
+        e->st_frame.prim_chunks_sram += g->pool_used < g->npool_sram ? g->pool_used : g->npool_sram;
+        e->st_frame.t_geo_work_us += g->t_work;
+        e->st_frame.t_geo_shadow_us += g->t_shadow;
+        e->st_frame.t_geo_xform_us += g->t_xform;
+        e->st_frame.t_geo_light_us += g->t_light;
     }
+    e->st_frame.tile_bufs_psram = e->tile[0].in_psram + e->tile[1].in_psram;
     e->st_frame.t_geom_us = (int)(t1 - e->t0);
     e->st_frame.t_raster_us = (int)(t2 - t1);
     e->st = e->st_frame;
