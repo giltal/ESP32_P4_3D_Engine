@@ -15,7 +15,8 @@
  *
  * The best score is kept in /sd/data/whackamole/best.txt.
  *
- * Arguments: `auto` = the computer plays (attract mode, for testing).
+ * Arguments: `auto` = the computer plays (attract mode, for testing);
+ *            `fps` = show the frame rate.
  */
 #include "papp/papp.h"
 #include "e3d.h"
@@ -251,18 +252,20 @@ static void mb_ellipsoid(mb_t *b, float cx, float cy, float cz, float rx, float 
     }
 }
 
-/* A tube round the y axis at (cx, cz) from y0 to y1; faces outwards, or inwards when in. */
-static void mb_tube(mb_t *b, float cx, float cz, float y0, float y1, float r, int seg, uint32_t rgb, bool in)
+/* A tube round the y axis at (cx, cz) from y0 to y1; faces outwards, or inwards when in.
+ * Its first corner is at angle ph. */
+static void mb_tube(mb_t *b, float cx, float cz, float y0, float y1, float r, int seg, uint32_t rgb, bool in,
+                    float ph)
 {
     int base = b->nv;
     for (int j = 0; j < seg; j++) {
-        float th = 2.f * (float)M_PI * (float)j / (float)seg;
+        float th = 2.f * (float)M_PI * (float)j / (float)seg + ph;
         mb_v(b, cx + r * cosf(th), y0, cz + r * sinf(th));
         mb_v(b, cx + r * cosf(th), y1, cz + r * sinf(th));
     }
     for (int j = 0; j < seg; j++) {
         int j1 = (j + 1) % seg;
-        float th = 2.f * (float)M_PI * ((float)j + 0.5f) / (float)seg;
+        float th = 2.f * (float)M_PI * ((float)j + 0.5f) / (float)seg + ph;
         float d[3] = { cosf(th), 0, sinf(th) };
         if (in) {
             d[0] = -d[0];
@@ -326,38 +329,53 @@ static e3d_mesh *mb_finish(mb_t *b, float crease)
 #define C_PIT    0x120C08u
 #define C_RIM    0x8C6038u
 
-static e3d_mesh *m_ground, *m_board, *m_mole, *m_gold, *m_spark;
+static e3d_mesh *m_ground, *m_board[GRID], *m_frame, *m_mole, *m_gold, *m_spark;
 
 /* The board: a turf top with a round hole in each cell, a raised lip round each hole,
- * a dark pipe under it, and wooden sides down to the lawn. */
-static e3d_mesh *make_board(void)
+ * a dark pipe under it, and the border round the cells. Its wooden sides down to the
+ * lawn are a mesh of their own (make_frame), the only part that casts a shadow: the
+ * board's shadow is the box's, and the holes' thousands of triangles would only cast
+ * it again underneath the board.
+ * One mesh per row of holes (the last one has the border too): the engine shares out
+ * its geometry work between the two cores an object at a time, and one board of over
+ * 3000 triangles kept one core busy while the other waited. */
+static e3d_mesh *make_board(int row)
 {
     mb_t b;
-    if (!mb_init(&b, 9000, 9000))
+    if (!mb_init(&b, 2000, 2000))
         return NULL;
     const float up[3] = { 0, 1, 0 };
     float half = CELL * 0.5f;
-    for (int r = 0; r < GRID; r++)
-        for (int c = 0; c < GRID; c++) {
-            float hx = hole_x(r), hz = hole_z(c);
-            int base = b.nv;
-            for (int j = 0; j < SEG; j++) {
-                float th = 2.f * (float)M_PI * (float)j / (float)SEG;
-                float cs = cosf(th), sn = sinf(th);
-                float t = half / fmaxf(fabsf(cs), fabsf(sn));   /* out to the cell's square edge */
-                mb_v(&b, hx + (HOLE_R + RIM_W) * cs, BOARD_Y, hz + (HOLE_R + RIM_W) * sn);
-                mb_v(&b, hx + t * cs, BOARD_Y, hz + t * sn);
-            }
-            for (int j = 0; j < SEG; j++) {
-                int j1 = (j + 1) % SEG;
-                mb_quad(&b, base + 2 * j, base + 2 * j + 1, base + 2 * j1 + 1, base + 2 * j1, C_TOP, up);
-            }
-            mb_tube(&b, hx, hz, BOARD_Y, BOARD_Y + RIM_H, HOLE_R + RIM_W, SEG, C_RIM, false);
-            mb_ring(&b, hx, hz, BOARD_Y + RIM_H, HOLE_R, HOLE_R + RIM_W, SEG, C_RIM, true);
-            mb_tube(&b, hx, hz, PIPE_Y, BOARD_Y + RIM_H, HOLE_R, SEG, C_PIPE, true);
-            mb_ring(&b, hx, hz, PIPE_Y, 0, HOLE_R, SEG, C_PIT, true);
+    for (int r = row, c = 0; c < GRID; c++) {
+        float hx = hole_x(r), hz = hole_z(c);
+        int base = b.nv;
+        for (int j = 0; j < SEG; j++) {
+            float th = 2.f * (float)M_PI * (float)j / (float)SEG;
+            float cs = cosf(th), sn = sinf(th);
+            float t = half / fmaxf(fabsf(cs), fabsf(sn));   /* out to the cell's square edge */
+            mb_v(&b, hx + (HOLE_R + RIM_W) * cs, BOARD_Y, hz + (HOLE_R + RIM_W) * sn);
+            mb_v(&b, hx + t * cs, BOARD_Y, hz + t * sn);
         }
-    /* the border round the cells, and the sides down to the lawn */
+        for (int j = 0; j < SEG; j++) {
+            int j1 = (j + 1) % SEG;
+            mb_quad(&b, base + 2 * j, base + 2 * j + 1, base + 2 * j1 + 1, base + 2 * j1, C_TOP, up);
+        }
+        mb_tube(&b, hx, hz, BOARD_Y, BOARD_Y + RIM_H, HOLE_R + RIM_W, SEG, C_RIM, false, 0);
+        mb_ring(&b, hx, hz, BOARD_Y + RIM_H, HOLE_R, HOLE_R + RIM_W, SEG, C_RIM, true);
+        /* the pipe: eight sides, just round the rim's opening and just under its top, so
+         * that its corners stay hidden under the rim and the turf; dark, so the sides
+         * don't show */
+        mb_tube(&b, hx, hz, PIPE_Y, BOARD_Y + RIM_H - 0.5f, HOLE_R / cosf((float)M_PI / 8.f) + 0.5f, 8,
+                C_PIPE, true, (float)M_PI / 8.f);
+        /* the pit: a square under the pipe (the turf hides what reaches past it) */
+        const float pr = HOLE_R * 1.15f;
+        int p0 = mb_v(&b, hx - pr, PIPE_Y, hz - pr), p1 = mb_v(&b, hx + pr, PIPE_Y, hz - pr);
+        int p2 = mb_v(&b, hx + pr, PIPE_Y, hz + pr), p3 = mb_v(&b, hx - pr, PIPE_Y, hz + pr);
+        mb_quad(&b, p0, p1, p2, p3, C_PIT, up);
+    }
+    if (row != GRID - 1)
+        return mb_finish(&b, 35.f);
+    /* the border round the cells */
     float ix0 = hole_x(0) - half, ix1 = hole_x(GRID - 1) + half;
     float iz0 = hole_z(0) - half, iz1 = hole_z(GRID - 1) + half;
     float ox0 = ix0 - BORDER, ox1 = ix1 + BORDER, oz0 = iz0 - BORDER, oz1 = iz1 + BORDER;
@@ -367,7 +385,25 @@ static e3d_mesh *make_board(void)
                   mb_v(&b, ix0, BOARD_Y, iz1) };
     for (int k = 0; k < 4; k++)
         mb_quad(&b, o[k], o[(k + 1) % 4], in[(k + 1) % 4], in[k], C_SIDE, up);
-    int g[4] = { mb_v(&b, ox0, 0, oz0), mb_v(&b, ox1, 0, oz0), mb_v(&b, ox1, 0, oz1), mb_v(&b, ox0, 0, oz1) };
+    return mb_finish(&b, 35.f);
+}
+
+/* The board's wooden sides, from its top down to the lawn. They stop just above the
+ * shadow plane (shadow_y = 1): a corner below it would keep a triangle from casting.
+ * Drawn double-sided, so the far sides cast too and the four make the box's shadow. */
+#define FRAME_Y0 1.5f
+static e3d_mesh *make_frame(void)
+{
+    mb_t b;
+    if (!mb_init(&b, 8, 8))
+        return NULL;
+    float half = CELL * 0.5f;
+    float ox0 = hole_x(0) - half - BORDER, ox1 = hole_x(GRID - 1) + half + BORDER;
+    float oz0 = hole_z(0) - half - BORDER, oz1 = hole_z(GRID - 1) + half + BORDER;
+    int o[4] = { mb_v(&b, ox0, BOARD_Y, oz0), mb_v(&b, ox1, BOARD_Y, oz0), mb_v(&b, ox1, BOARD_Y, oz1),
+                 mb_v(&b, ox0, BOARD_Y, oz1) };
+    int g[4] = { mb_v(&b, ox0, FRAME_Y0, oz0), mb_v(&b, ox1, FRAME_Y0, oz0), mb_v(&b, ox1, FRAME_Y0, oz1),
+                 mb_v(&b, ox0, FRAME_Y0, oz1) };
     const float out[4][3] = { { 0, 0, -1 }, { 1, 0, 0 }, { 0, 0, 1 }, { -1, 0, 0 } };
     for (int k = 0; k < 4; k++)
         mb_quad(&b, o[k], o[(k + 1) % 4], g[(k + 1) % 4], g[k], C_SIDE, out[k]);
@@ -380,14 +416,15 @@ static e3d_mesh *make_mole(uint32_t fur, uint32_t paw, float s)
     mb_t b;
     if (!mb_init(&b, 700, 1400))
         return NULL;
-    mb_ellipsoid(&b, 0, 36 * s, 0, 25 * s, 38 * s, 25 * s, 12, 8, fur);                    /* body */
-    mb_ellipsoid(&b, -21 * s, 42 * s, 0, 12 * s, 9 * s, 13 * s, 8, 5, 0xE8B890u);           /* snout */
-    mb_ellipsoid(&b, -33 * s, 45 * s, 0, 5 * s, 5 * s, 5 * s, 6, 4, 0xF06080u);             /* nose */
-    mb_ellipsoid(&b, -27 * s, 32 * s, 0, 3 * s, 5 * s, 6 * s, 6, 4, 0xFFFFF0u);             /* teeth */
+    /* a few pixels across on screen: the small parts need few sides */
+    mb_ellipsoid(&b, 0, 36 * s, 0, 25 * s, 38 * s, 25 * s, 10, 6, fur);                    /* body */
+    mb_ellipsoid(&b, -21 * s, 42 * s, 0, 12 * s, 9 * s, 13 * s, 6, 4, 0xE8B890u);           /* snout */
+    mb_ellipsoid(&b, -33 * s, 45 * s, 0, 5 * s, 5 * s, 5 * s, 5, 3, 0xF06080u);             /* nose */
+    mb_ellipsoid(&b, -27 * s, 32 * s, 0, 3 * s, 5 * s, 6 * s, 4, 3, 0xFFFFF0u);             /* teeth */
     for (int k = -1; k <= 1; k += 2) {
-        mb_ellipsoid(&b, -18 * s, 57 * s, 10 * s * k, 4.5f * s, 5 * s, 4.5f * s, 6, 4, 0x101010u);   /* eyes */
-        mb_ellipsoid(&b, -2 * s, 70 * s, 17 * s * k, 4 * s, 7 * s, 7 * s, 6, 4, paw);                /* ears */
-        mb_ellipsoid(&b, -27 * s, 25 * s, 19 * s * k, 9 * s, 5 * s, 8 * s, 6, 4, paw);               /* paws */
+        mb_ellipsoid(&b, -18 * s, 57 * s, 10 * s * k, 4.5f * s, 5 * s, 4.5f * s, 5, 3, 0x101010u);   /* eyes */
+        mb_ellipsoid(&b, -2 * s, 70 * s, 17 * s * k, 4 * s, 7 * s, 7 * s, 5, 3, paw);                /* ears */
+        mb_ellipsoid(&b, -27 * s, 25 * s, 19 * s * k, 9 * s, 5 * s, 8 * s, 5, 3, paw);               /* paws */
     }
     return mb_finish(&b, 60.f);
 }
@@ -449,7 +486,8 @@ static tapfx_t g_tapfx[MAX_TAPS];
 static int     g_game = G_TITLE;
 static float   g_time_left, g_spawn_t, g_t, g_shake, g_over_t;
 static int     g_score, g_best, g_combo, g_hits, g_taps, g_escaped;
-static bool    g_new_best, g_auto;
+static bool    g_new_best, g_auto, g_show_fps;
+static float   g_fps;
 
 static float frand(void) { return (float)rand() / (float)RAND_MAX; }
 
@@ -840,14 +878,6 @@ static input_t read_input(papp_surface_t *surf)
 }
 
 /* ── Drawing ─────────────────────────────────────────────────────────────── */
-static void sky_row(uint16_t *row, int y, int w, void *ctx)
-{
-    int t = y * 255 / H;
-    uint16_t c = PAPP_RGB565(90 + t / 6, 150 + t / 6, 230 - t / 10);
-    for (int x = 0; x < w; x++)
-        row[x] = c;
-}
-
 static void draw_mesh(e3d_t *e, const e3d_mesh *mesh, const e3d_mat *m, int32_t rgb, uint32_t flags)
 {
     e3d_object o;
@@ -867,7 +897,9 @@ static void draw_scene(e3d_t *e)
 
     e3d_mat m;
     e3d_identity(&m);
-    draw_mesh(e, m_board, &m, -1, 0);
+    for (int r = 0; r < GRID; r++)
+        draw_mesh(e, m_board[r], &m, -1, E3D_NO_SHADOW);
+    draw_mesh(e, m_frame, &m, -1, E3D_DOUBLE_SIDED);
 
     for (int r = 0; r < GRID; r++)
         for (int c = 0; c < GRID; c++) {
@@ -1022,27 +1054,36 @@ static void draw_hud(uint16_t *px, int stride, const e3d_camera *cam)
 /* ── Main ────────────────────────────────────────────────────────────────── */
 int main(int argc, char **argv)
 {
-    for (int i = 1; i < argc; i++)
+    for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "auto"))
             g_auto = true;
+        else if (!strcmp(argv[i], "fps"))
+            g_show_fps = true;
+    }
     srand((unsigned)papp_time_us());
 
     papp_surface_cfg_t cfg = { .width = W, .height = H, .format = PAPP_PIXFMT_RGB565,
                                .scale = PAPP_SCALE_FIT_ASPECT, .buffers = 2 };
     papp_surface_t *surf = papp_disp_surface_create(&cfg);
     e3d_t *e = e3d_create(W, H, 2);
-    m_ground = e3d_mesh_floor(-400, -1400, 1800, 1400, 0, 20, 0x4C9A34, 0x3F862B);
-    m_board = make_board();
+    /* the lawn the camera sees (x about 290..1120, z +-750), in the same 110 x 140 tiles
+     * as a 20 x 20 floor over -400..1800 x -1400..1400: triangles far off screen would
+     * each take the engine's slow clipping path */
+    m_ground = e3d_mesh_floor(40, -840, 1360, 840, 0, 12, 0x4C9A34, 0x3F862B);
+    bool boards = true;
+    for (int r = 0; r < GRID; r++)
+        boards = (m_board[r] = make_board(r)) && boards;
+    m_frame = make_frame();
     m_mole = make_mole(0x7A5030u, 0xE8A0A0u, MOLE_S);
     m_gold = make_mole(0xF0B828u, 0xFFE070u, MOLE_S);
     m_spark = make_spark();
-    if (!surf || !e || !m_ground || !m_board || !m_mole || !m_gold || !m_spark) {
+    if (!surf || !e || !m_ground || !boards || !m_frame || !m_mole || !m_gold || !m_spark) {
         papp_log("whackamole: out of memory\n");
         return 1;
     }
 
     e3d_set_focal(e, FOCAL);
-    e3d_set_background_rows(e, sky_row, NULL);
+    /* the lawn fills the whole view: no sky to draw */
     *e3d_light_get(e) = (e3d_light){ .pos = { CX - 250, 900, -420 }, .r = 255, .g = 248, .b = 230 };
     e3d_params *par = e3d_params_get(e);
     par->ambient = 0.42f;
@@ -1051,6 +1092,7 @@ int main(int argc, char **argv)
     par->shadows = true;
     par->shadow_y = 1.f;
     par->shadow_dark = 0.55f;
+    par->clear_rgb565 = PAPP_RGB565(110, 170, 225);
 
     /* sound */
     g_snd_lock = papp_mutex_create(false);
@@ -1069,8 +1111,8 @@ int main(int argc, char **argv)
         g_game = G_PLAY;
 
     e3d_camera *cam = e3d_cam(e);
-    int64_t last = papp_time_us();
-    int last_tick = -1;
+    int64_t last = papp_time_us(), perf_t0 = last;
+    int last_tick = -1, perf_n = 0, perf_geom = 0, perf_raster = 0;
     while (!papp_exit_requested()) {
         int64_t now = papp_time_us();
         float dt = (float)(now - last) * 1e-6f;
@@ -1160,6 +1202,25 @@ int main(int argc, char **argv)
         e3d_end(e);
         draw_hud(px, stride, cam);
         draw_exit(px, stride);
+        if (g_show_fps) {
+            char t[16];
+            snprintf(t, sizeof(t), "%d FPS", (int)(g_fps + 0.5f));
+            text_sh(px, stride, 4, H - 10, t, 0xFFFF, 1);
+        }
+
+        /* the frame rate, on screen with `fps` and in the log every 5 s */
+        const e3d_stats *st = e3d_get_stats(e);
+        perf_n++;
+        perf_geom += st->t_geom_us;
+        perf_raster += st->t_raster_us;
+        if (now - perf_t0 >= 5000000) {
+            g_fps = (float)perf_n * 1e6f / (float)(now - perf_t0);
+            papp_log("whackamole: %.1f fps, objs %d, tris %d/%d, shadow %d, geom %d us, raster %d us\n", g_fps,
+                     st->objects, st->tris_drawn, st->tris_in, st->shadow_tris, perf_geom / perf_n,
+                     perf_raster / perf_n);
+            perf_t0 = now;
+            perf_n = perf_geom = perf_raster = 0;
+        }
         papp_disp_present(surf);
     }
 
@@ -1173,7 +1234,9 @@ int main(int argc, char **argv)
         papp_mutex_destroy(g_snd_lock);
     e3d_destroy(e);
     e3d_mesh_free(m_ground);
-    e3d_mesh_free(m_board);
+    for (int r = 0; r < GRID; r++)
+        e3d_mesh_free(m_board[r]);
+    e3d_mesh_free(m_frame);
     e3d_mesh_free(m_mole);
     e3d_mesh_free(m_gold);
     e3d_mesh_free(m_spark);
