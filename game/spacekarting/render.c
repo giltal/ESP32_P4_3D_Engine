@@ -83,8 +83,8 @@ void render_setup(e3d_t *e)
     par->shadows = true;
     par->shadow_y = 0.03f;
     par->shadow_dark = 0.55f;
-    par->ambient = 0.42f;
-    par->diffuse = 0.85f;
+    par->ambient = 0.58f;
+    par->diffuse = 0.80f;
     par->specular = 0.3f;
     par->shininess = 12.f;
     par->fog_density = 0.f;

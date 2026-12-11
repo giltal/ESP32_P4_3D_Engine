@@ -341,7 +341,7 @@ static void b_walls(int c, int lod)
                 int band = (rows[k] + rows[k + 1]) / 2;
                 if (band > NROWS - 2)
                     band = NROWS - 2;
-                float vary = 0.92f + 0.12f * (hn(j0 + i * step, rows[k] + 20, s) * 0.5f + 0.5f);
+                float vary = 0.98f + 0.04f * (hn(j0 + i * step, rows[k] + 20, s) * 0.5f + 0.5f);
                 b_quad_out(a, b, b + 1, a + 1, shade_rgb(g_trk->band[band], vary), 0, 0, -(float)s);
             }
     }
@@ -469,7 +469,7 @@ static void b_tube(int c, bool glow)
         for (int i = 0; i + 1 < ns; i++)
             for (int k = 0; k < 5; k++) {
                 int a = base + i * 6 + k, b = a + 6;
-                float sh = ((j0 + i) & 1) ? 0.92f : 1.04f;
+                float sh = ((j0 + i) & 1) ? 0.97f : 1.02f;
                 uint32_t col = k == 2 ? shade_rgb(t->tun_wall, 0.8f * sh) : shade_rgb(t->tun_wall, sh);
                 float mx = 0, my = 0, mz = 0;
                 /* faces point inward: the inside point is the tube's middle */
@@ -582,7 +582,7 @@ bool trk_build(int track)
                 if (kind == CK_MOUTH)
                     b_tube(c, false);
             }
-            ch->wall[lod] = b_bake(kind == CK_OPEN ? 48.f : 20.f);
+            ch->wall[lod] = b_bake(kind == CK_OPEN ? 65.f : 62.f);
             b_reset();
             if (kind != CK_OPEN)
                 b_deck(c);
