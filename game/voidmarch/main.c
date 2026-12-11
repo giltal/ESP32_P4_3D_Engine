@@ -19,15 +19,22 @@
  * menu) and "Continue" (title screen) bring it back. One slot; it stays after a
  * game over.
  *
+ * Settings: the pause menu's MODE (standard / high fps) and DITHER rows, kept in
+ * /sd/data/voidmarch/settings.txt (quality=0/1, dither=0/1). High FPS also halves the
+ * sparks and takes the shadows of the sparks and the bunker blocks away.
+ *
  * Pad: D-pad or left stick moves (up = forwards), A/B fires.
  * Touch: the ship follows the finger (a little ahead of it); holding fires.
  * Pause: START, SELECT or tap the top-right corner.
  *
  * Arguments: `auto` = the computer plays (attract mode, for testing),
- *            `wave N` = start at wave N, `icon` = a still close-up for the icon.
+ *            `wave N` = start at wave N, `icon` = a still close-up for the icon,
+ *            `hifps` = start in High FPS mode, `dither` = dithering on.
  */
 #include "papp/papp.h"
 #include "e3d.h"
+#include "e3d_sprite.h"
+#include "logo.h"   /* the title logo */
 #include "../common/gmenu.h"
 
 #include <math.h>
@@ -407,6 +414,9 @@ static float   g_state_t, g_t, g_shake, g_flash, g_inv_t;
 static float   g_sx = SHIP_X0 + 10.f, g_sz;   /* ship position in the plane */
 static float   g_fire_cd, g_roll, g_pitch;
 static bool    g_auto, g_icon;
+static int     g_quality;                /* 0 = standard, 1 = high fps (E3D_QUALITY_FAST) */
+static bool    g_dither;                 /* ordered dithering of smooth shading */
+static e3d_t  *g_e;
 static int     g_beat_n;
 
 static float frand(void) { return (float)rand() / (float)RAND_MAX; }
@@ -506,6 +516,8 @@ static void new_game(int wave)
 /* ── Effects ─────────────────────────────────────────────────────────────── */
 static void spawn_parts(float x, float y, float z, uint32_t rgb, int n, float speed, bool hot)
 {
+    if (g_quality)
+        n = (n + 1) / 2;                 /* high fps: half the sparks */
     for (int k = 0, i = 0; k < MAX_PARTS && i < n; k++) {
         spark_t *s = &g_part[k];
         if (s->life > 0)
@@ -586,6 +598,37 @@ static void hiscore_io(bool save)
             fclose(f);
         }
     }
+}
+
+/* the settings: MODE (quality) and DITHER */
+static void settings_io(bool save)
+{
+    const char *path = "/sd/data/voidmarch/settings.txt";
+    if (save) {
+        mkdir("/sd/data", 0777);
+        mkdir("/sd/data/voidmarch", 0777);
+        FILE *f = fopen(path, "w");
+        if (f) {
+            fprintf(f, "quality=%d\ndither=%d\n", g_quality, g_dither ? 1 : 0);
+            fclose(f);
+        }
+    } else {
+        FILE *f = fopen(path, "r");
+        if (f) {
+            int v;
+            if (fscanf(f, "quality=%d ", &v) == 1)
+                g_quality = v ? 1 : 0;
+            if (fscanf(f, "dither=%d", &v) == 1)
+                g_dither = v != 0;
+            fclose(f);
+        }
+    }
+}
+
+static void apply_quality(e3d_t *e)
+{
+    e3d_set_quality(e, g_quality ? E3D_QUALITY_FAST : E3D_QUALITY_STANDARD);
+    e3d_params_get(e)->dither = g_dither;
 }
 
 /* ── Saved game: wave, score, lives, the formation and the bunkers ───────── */
@@ -1286,7 +1329,7 @@ static void draw_scene(e3d_t *e)
             int base = bcol_full(c) == 1 ? 1 : 0;     /* the arch: the inner columns are only the top block */
             for (int q = 0; q < g_bunk[b][c]; q++) {
                 m = mat_at(BUNK_X, BLK_H * (float)(base + q), bcol_z(b, c), 0, 0, 0, 1, 1, 1);
-                draw_obj(e, m_blk, &m, 0x48D068, 0);
+                draw_obj(e, m_blk, &m, 0x48D068, g_quality ? E3D_NO_SHADOW : 0);
             }
         }
 
@@ -1345,7 +1388,7 @@ static void draw_scene(e3d_t *e)
         if (s->hot)
             draw_obj(e, m_part, &m, (int32_t)mix_rgb(0x801000, s->rgb, t * 1.4f), E3D_UNLIT | E3D_DOUBLE_SIDED);
         else
-            draw_obj(e, m_part, &m, (int32_t)s->rgb, E3D_FLAT | E3D_DOUBLE_SIDED);
+            draw_obj(e, m_part, &m, (int32_t)s->rgb, E3D_FLAT | E3D_DOUBLE_SIDED | (g_quality ? E3D_NO_SHADOW : 0));
     }
 
     /* fireballs: an unlit sphere that swells and cools */
@@ -1410,6 +1453,17 @@ static void shade(uint16_t *px, int y0, int y1)
     }
 }
 
+/* the title logo: a sprite made by tools/make_logo.py and tools/make_sprite.py, centred where
+ * the title text of that scale would be; false if it cannot be used (then draw the text) */
+static bool title_logo(uint16_t *px, int stride, int w, int h, int y, int scale, const uint8_t *blob, size_t n)
+{
+    e3d_sprite s;
+    if (!e3d_sprite_from_blob(&s, blob, n) || s.w > w)
+        return false;
+    e3d_sprite_draw(px, stride, w, h, (w - s.w) / 2, y - (s.h - 7 * scale) / 2, &s);
+    return true;
+}
+
 static void draw_hud(uint16_t *px)
 {
     char line[48];
@@ -1438,7 +1492,8 @@ static void draw_hud(uint16_t *px)
     switch (g_state) {
     case ST_TITLE:
         shade(px, 56, 176);
-        text_c(px, 70, "VOIDMARCH", 0xFFFF, 4);
+        if (!title_logo(px, W, W, H, 70, 4, logo, sizeof logo))
+            text_c(px, 70, "VOIDMARCH", 0xFFFF, 4);
         text_c(px, 110, "HOLD THE LINE", 0xFE60, 1);
         if (((int)(g_t * 2.f)) & 1)
             text_c(px, 140, "PRESS A OR TAP TO PLAY", 0xFFFF, 1);
@@ -1533,9 +1588,20 @@ static int menu(const char *title, const char *const *items, int n)
 /* returns false to exit */
 static bool pause_menu(void)
 {
-    enum { M_RESUME, M_SAVE, M_LOAD, M_SAVE_EXIT, M_RESTART, M_EXIT };
-    static const char *const items[] = { "Resume", "Save game", "Load game", "Save and exit", "Restart", "Exit" };
-    int r = menu("Voidmarch", items, 6);
+    enum { M_RESUME, M_MODE, M_DITHER, M_SAVE, M_LOAD, M_SAVE_EXIT, M_RESTART, M_EXIT };
+    static const char *const onoff[] = { "OFF", "ON" };
+    static const char *const modes[] = { "STANDARD", "HIGH FPS" };
+    int q = g_quality, di = g_dither;
+    gm_row_t rows[] = { GM_ACT("RESUME"), GM_OPT("MODE", modes, 2, &q), GM_OPT("DITHER", onoff, 2, &di), GM_ACT("SAVE GAME"),
+                        GM_ACT("LOAD GAME"), GM_ACT("SAVE AND EXIT"), GM_ACT("RESTART"), GM_ACT("EXIT") };
+    int r = menu_rows("VOIDMARCH", rows, 8);
+    if (q != g_quality || di != g_dither) {
+        g_quality = q;
+        g_dither = di;
+        if (g_e)
+            apply_quality(g_e);
+        settings_io(true);
+    }
     if (r == M_SAVE || r == M_SAVE_EXIT) {
         bool ok = save_game();
         note(ok ? "GAME SAVED" : g_state == ST_OVER || g_state == ST_TITLE || g_lives <= 0 ? "NOTHING TO SAVE"
@@ -1654,6 +1720,7 @@ static void free_meshes(void)
 int main(int argc, char **argv)
 {
     int start_wave = 0;
+    settings_io(false);
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "auto"))
             g_auto = true;
@@ -1661,6 +1728,10 @@ int main(int argc, char **argv)
             g_icon = true;
         else if (!strcmp(argv[i], "wave") && i + 1 < argc)
             start_wave = atoi(argv[++i]) - 1;
+        else if (!strcmp(argv[i], "hifps"))
+            g_quality = 1;
+        else if (!strcmp(argv[i], "dither"))
+            g_dither = true;
     }
     if (start_wave < 0)
         start_wave = 0;
@@ -1693,6 +1764,8 @@ int main(int argc, char **argv)
     par->diffuse = 0.8f;
     par->specular = 0.35f;
     par->shininess = 16.f;
+    g_e = e;
+    apply_quality(e);
 
     g_snd_lock = papp_mutex_create(false);
     papp_audio_cfg_t acfg = { .rate = SR, .channels = 1, .format = PAPP_AUDIO_S16, .latency_ms = 60 };

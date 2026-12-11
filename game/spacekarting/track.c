@@ -664,7 +664,7 @@ void trk_free(void)
 }
 
 /* ── Drawing ─────────────────────────────────────────────────────────────── */
-#define NEAR_D 96.f
+#define NEAR_D (g_view_d * (96.f / 440.f))   /* the LOD switch: 96 m at the full view distance */
 static const uint32_t k_rainbow[6] = { 0xFF3030, 0xFF9A20, 0xFFE830, 0x30F060, 0x30B0FF, 0xB050FF };
 
 /* is something at (x, z) in front of the camera and in range? (x relative-wrapped) */

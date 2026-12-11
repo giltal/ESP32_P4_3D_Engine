@@ -26,10 +26,16 @@
  * bottom right, REV above BRAKE, the top-right corner pauses.
  *
  * Arguments: `auto` = the computer drives (for testing; no records, `rec` = they count),
- *            `icon` = a still close-up for the icon, `laps N`, `fps` = show the frame rate.
+ *            `icon` = a still close-up for the icon, `laps N`, `fps` = show the frame rate,
+ *            `hifps` = start in High FPS mode, `dither` = dithering on.
+ *
+ * Settings (/sd/data/dustline/settings.txt): evening, stage, controls, ghost, and the pause menu's
+ * MODE (standard / high fps: quality=0/1) and DITHER (dither=0/1).
  */
 #include "papp/papp.h"
 #include "e3d.h"
+#include "e3d_sprite.h"
+#include "logo.h"   /* the title logo */
 #include "../common/gmenu.h"
 
 #include <math.h>
@@ -1370,6 +1376,8 @@ static const char *stage_path(const char *base, const char *ext)
 static bool g_look_dirty;                 /* the evening switch changed: apply_look in the main loop */
 static bool g_nofog;                      /* test switch: evening without the haze */
 static bool g_notes_on = true;
+static int  g_quality;                    /* 0 = standard, 1 = high fps (E3D_QUALITY_FAST) */
+static bool g_dither;                     /* ordered dithering of smooth shading */
 
 static bool    g_ghost_on = true;
 
@@ -1380,8 +1388,9 @@ static void settings_io(bool save)
         mkdir(DATA_DIR, 0777);
         FILE *f = fopen(SET_PATH, "w");
         if (f) {
-            fprintf(f, "evening=%d\nstage=%d\ncontrols=%d\ntriggers=%d\nwheel=%d\nghost=%d\n", g_evening ? 1 : 0,
-                    g_stage, g_ctrl, g_swap_trig ? 1 : 0, g_wheel_rot, g_ghost_on ? 1 : 0);
+            fprintf(f, "evening=%d\nstage=%d\ncontrols=%d\ntriggers=%d\nwheel=%d\nghost=%d\nquality=%d\ndither=%d\n",
+                    g_evening ? 1 : 0, g_stage, g_ctrl, g_swap_trig ? 1 : 0, g_wheel_rot, g_ghost_on ? 1 : 0, g_quality,
+                    g_dither ? 1 : 0);
             fclose(f);
         }
     } else {
@@ -1400,8 +1409,12 @@ static void settings_io(bool save)
                 g_swap_trig = v != 0;
             if (fscanf(f, "wheel=%d ", &v) == 1 && v >= 40 && v <= 900)
                 g_wheel_rot = v;
-            if (fscanf(f, "ghost=%d", &v) == 1)
+            if (fscanf(f, "ghost=%d ", &v) == 1)
                 g_ghost_on = v != 0;
+            if (fscanf(f, "quality=%d ", &v) == 1)     /* older files end before these */
+                g_quality = v ? 1 : 0;
+            if (fscanf(f, "dither=%d", &v) == 1)
+                g_dither = v != 0;
             fclose(f);
         }
     }
@@ -2291,6 +2304,8 @@ static int      s_horizon;
    ground each row shows. */
 #define FOG_RGB      0xE8B888
 #define FOG_DENSITY  0.005f
+/* High FPS turns the engine's fog off, so the painted ground then has none either */
+static bool fog_on(void) { return g_evening && !g_nofog && !g_quality; }
 static void make_palette(void)
 {
     bool ev = g_evening;
@@ -2301,7 +2316,7 @@ static void make_palette(void)
         float g = clampf((float)(y - s_horizon) / (float)(H - s_horizon), 0, 1);
         uint32_t grass = ev ? mix_rgb(st->ev_ground[0], st->ev_ground[1], sqrtf(g))
                             : mix_rgb(st->ground[0], st->ground[1], sqrtf(g));
-        if (ev && y >= s_horizon) {
+        if (ev && fog_on() && y >= s_horizon) {
             /* the ground this row shows, and the fog the engine would give it */
             float a = atanf(((float)y + 0.5f - H * 0.5f) / FOCAL) - CAM_PITCH * RAD;
             float d = a > 0.002f ? CAM_UP / tanf(a) : 2000.f;
@@ -2333,6 +2348,8 @@ static void apply_look(e3d_t *e)
     par->fog_density = g_evening && !g_nofog ? FOG_DENSITY : 0.f;
     par->fog_rgb565 = rgb565(FOG_RGB);
     par->fog_keep_bg = true;
+    par->dither = g_dither;
+    e3d_set_quality(e, g_quality ? E3D_QUALITY_FAST : E3D_QUALITY_STANDARD);
     make_palette();
 }
 
@@ -2464,7 +2481,7 @@ static void draw_scene(e3d_t *e)
             continue;
         if (dx * ch + dz * sh < -k->r)
             continue;            /* behind */
-        int lod = d > 110.f + k->r ? 1 : 0;
+        int lod = d > (g_quality ? 70.f : 110.f) + k->r ? 1 : 0;   /* high fps: nearer LOD switch */
         draw_obj(e, k->road[lod], &id, -1, E3D_FLOOR);
     }
     /* the car and its shadow */
@@ -2503,9 +2520,9 @@ static void draw_scene(e3d_t *e)
         const chunk_t *k = &g_chunk[i];
         float dx = k->cx - cx, dz = k->cz - cz;
         float d = hypotf(dx, dz);
-        if (d > 330.f + k->r || dx * ch + dz * sh < -k->r)
+        if (d > (g_quality ? 260.f : 330.f) + k->r || dx * ch + dz * sh < -k->r)
             continue;
-        int lod = d > 70.f + k->r ? 1 : 0;
+        int lod = d > (g_quality ? 45.f : 70.f) + k->r ? 1 : 0;
         if (k->scen[lod])
             draw_obj(e, k->scen[lod], &id, -1, E3D_NO_SHADOW);
     }
@@ -2939,6 +2956,17 @@ static void draw_bars(uint16_t *px)
 
 static bool g_tm_open;                    /* the title menu (below) is up */
 
+/* the title logo: a sprite made by tools/make_logo.py and tools/make_sprite.py, centred where
+ * the title text of that scale would be; false if it cannot be used (then draw the text) */
+static bool title_logo(uint16_t *px, int stride, int w, int h, int y, int scale, const uint8_t *blob, size_t n)
+{
+    e3d_sprite s;
+    if (!e3d_sprite_from_blob(&s, blob, n) || s.w > w)
+        return false;
+    e3d_sprite_draw(px, stride, w, h, (w - s.w) / 2, y - (s.h - 7 * scale) / 2, &s);
+    return true;
+}
+
 static void draw_hud(uint16_t *px, const actions_t *act, float fps)
 {
     char line[64], t1[16], t2[16];
@@ -2947,7 +2975,8 @@ static void draw_hud(uint16_t *px, const actions_t *act, float fps)
         if (g_tm_open)
             return;
         shade_box(px, 0, 40, W, 176, 4);
-        text_c(px, 54, "DUSTLINE", 0xFFFF, 5);
+        if (!title_logo(px, W, W, H, 54, 5, logo, sizeof logo))
+            text_c(px, 54, "DUSTLINE", 0xFFFF, 5);
         text_c(px, 96, "A RALLY STAGE AGAINST THE CLOCK", 0xFE60, 1);
         snprintf(line, sizeof(line), "STAGE  %s", g_st->name);
         text_c(px, 106, line, 0xFFFF, 1);
@@ -3301,15 +3330,19 @@ __attribute__((unused)) static int menu(const char *title, const char *const *it
 static bool pause_menu(void)
 {
     /* a saved race is loaded by Continue on the title; Ghost and Evening change with left/right */
-    enum { M_RESUME, M_GHOST, M_EVENING, M_SAVE, M_SAVE_EXIT, M_RESTART, M_EXIT };
+    enum { M_RESUME, M_GHOST, M_EVENING, M_MODE, M_DITHER, M_SAVE, M_SAVE_EXIT, M_RESTART, M_EXIT };
     static const char *const onoff[] = { "OFF", "ON" };
-    int gh = g_ghost_on, ev = g_evening;
-    gm_row_t rows[] = { GM_ACT("RESUME"), GM_OPT("GHOST", onoff, 2, &gh), GM_OPT("EVENING", onoff, 2, &ev), GM_ACT("SAVE RACE"),
+    static const char *const modes[] = { "STANDARD", "HIGH FPS" };
+    int gh = g_ghost_on, ev = g_evening, q = g_quality, di = g_dither;
+    gm_row_t rows[] = { GM_ACT("RESUME"), GM_OPT("GHOST", onoff, 2, &gh), GM_OPT("EVENING", onoff, 2, &ev),
+                        GM_OPT("MODE", modes, 2, &q), GM_OPT("DITHER", onoff, 2, &di), GM_ACT("SAVE RACE"),
                         GM_ACT("SAVE AND EXIT"), GM_ACT("RESTART RACE"), GM_ACT("EXIT") };
-    int r = menu_rows("DUSTLINE", rows, 7);
-    if (gh != g_ghost_on || ev != g_evening) {
-        if (ev != g_evening) {
+    int r = menu_rows("DUSTLINE", rows, 9);
+    if (gh != g_ghost_on || ev != g_evening || q != g_quality || di != g_dither) {
+        if (ev != g_evening || q != g_quality || di != g_dither) {
             g_evening = ev;
+            g_quality = q;
+            g_dither = di;
             g_look_dirty = true;
         }
         g_ghost_on = gh;
@@ -3613,6 +3646,10 @@ int main(int argc, char **argv)
             g_evening = false;
         else if (!strcmp(argv[i], "nofog"))
             g_nofog = true;
+        else if (!strcmp(argv[i], "hifps"))
+            g_quality = 1;
+        else if (!strcmp(argv[i], "dither"))
+            g_dither = true;
         else if (!strcmp(argv[i], "rec"))
             g_auto_rec = true;
         else if (!strcmp(argv[i], "icon"))

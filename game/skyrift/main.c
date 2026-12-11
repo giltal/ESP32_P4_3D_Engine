@@ -18,6 +18,12 @@
  *
  * Speed classes: VENOM, FLASH, RAPIER, PHANTOM. Three laps by default.
  * Records (best lap, best race per track and class) in /sd/data/skyrift/records.txt.
+ * Save: the pause menu's "Save race" keeps the race (track, class, laps, race time and
+ * every ship: distance, line, energy, weapon, laps and lap times) in
+ * /sd/data/skyrift/save.txt; "Continue" on the title brings it back after a countdown,
+ * all ships from a standstill. The save stays until the race is over.
+ * Settings (also in the pause menu): Mode STANDARD / HIGH FPS (the engine's fast mode,
+ * plus a shorter draw distance and nearer detail switches) and Dither OFF / ON.
  *
  * Controls:
  *   LEFT/RIGHT, left stick   steer          (roller boards: the roller steers)
@@ -31,10 +37,15 @@
  *
  * Arguments: `auto` = the computer flies your ship too (testing),
  *            `fps` = show the frame rate, `track N`, `class N`, `laps N`,
- *            `res N` = frame size 0..3 (400x240 (default), 480x288, 560x336, 640x384; also in Settings).
+ *            `res N` = frame size 0..3 (400x240 (default), 480x288, 560x336, 640x384; also in Settings),
+ *            `hifps` = start in High FPS mode, `dither` = dithering on,
+ *            `savetest` = the computer races (as `auto`), saves after about 10 s and exits,
+ *            `continue` = load the saved race at start and go straight into it.
  */
 #include "papp/papp.h"
 #include "e3d.h"
+#include "e3d_sprite.h"
+#include "logo.h"   /* the title: tools/make_logo.py + tools/make_sprite.py */
 
 #include <math.h>
 #include <stdio.h>
@@ -1483,6 +1494,7 @@ static char g_msg[32];
 static float g_msg_t;
 static float g_best_lap_rec, g_best_race_rec;    /* records of this track and class */
 static bool g_new_lap_rec, g_new_race_rec;
+static bool g_resumed;                           /* the countdown of a continued race */
 
 static void note(const char *m, float t)
 {
@@ -1956,12 +1968,16 @@ static void ai_drive(ship_t *s, float dt)
 #define DATA_DIR "/sd/data/skyrift"
 #define REC_PATH DATA_DIR "/records.txt"
 #define SET_PATH DATA_DIR "/settings.txt"
+#define SAVE_PATH DATA_DIR "/save.txt"
+static int g_save_lap = -1;                 /* the player's lap in the saved race, -1 = none */
 static float g_rec[NTRACKS][4][2];          /* best lap, best race */
 enum { CTRL_PAD, CTRL_ROLLER, NCTRL };
 static const char *const ctrl_name[NCTRL] = { "Pad / stick", "Roller" };
 static int g_ctrl = -1;
 static bool g_autothrust;
 static int g_team;                          /* the player's team */
+static int g_quality;                       /* 0 standard, 1 high fps (the engine's fast mode) */
+static int g_dither;                        /* dithered smooth shading */
 
 static void records_io(bool save)
 {
@@ -1999,8 +2015,8 @@ static void settings_io(bool save)
         mkdir(DATA_DIR, 0777);
         FILE *f = fopen(SET_PATH, "w");
         if (f) {
-            fprintf(f, "track=%d\nclass=%d\nlaps=%d\ncontrols=%d\nauto=%d\nteam=%d\nres=%d\n", g_track_i, g_class, g_laps,
-                    g_ctrl, g_autothrust ? 1 : 0, g_team, g_res);
+            fprintf(f, "track=%d\nclass=%d\nlaps=%d\ncontrols=%d\nauto=%d\nteam=%d\nres=%d\nquality=%d\ndither=%d\n", g_track_i, g_class,
+                    g_laps, g_ctrl, g_autothrust ? 1 : 0, g_team, g_res, g_quality, g_dither);
             fclose(f);
         }
     } else {
@@ -2013,7 +2029,10 @@ static void settings_io(bool save)
             if (fscanf(f, "controls=%d ", &v) == 1 && v >= 0 && v < NCTRL) g_ctrl = v;
             if (fscanf(f, "auto=%d ", &v) == 1) g_autothrust = v != 0;
             if (fscanf(f, "team=%d ", &v) == 1 && v >= 0 && v < NSHIPS) g_team = v;
-            if (fscanf(f, "res=%d", &v) == 1 && v >= 0 && v < NRES) g_res = v;
+            if (fscanf(f, "res=%d ", &v) == 1 && v >= 0 && v < NRES) g_res = v;
+            /* added in 1.3.0: older files end before these */
+            if (fscanf(f, "quality=%d ", &v) == 1) g_quality = v != 0;
+            if (fscanf(f, "dither=%d", &v) == 1) g_dither = v != 0;
             fclose(f);
         }
     }
@@ -2068,6 +2087,7 @@ static void race_reset(void)
     g_race_t = 0;
     g_state_t = 0;
     g_beeps = -1;
+    g_resumed = false;
     g_new_lap_rec = g_new_race_rec = false;
     g_best_lap_rec = g_rec[g_track_i][g_class][0];
     g_best_race_rec = g_rec[g_track_i][g_class][1];
@@ -2130,6 +2150,15 @@ static void sort_places(void)
         g_ship[g_order[i]].place = i + 1;
 }
 
+/* a race over (finished or eliminated): the save is spent (not by the computer's test races) */
+static void save_spent(void)
+{
+    if (g_auto || g_save_lap < 0)
+        return;
+    remove(SAVE_PATH);
+    g_save_lap = -1;
+}
+
 static void laps_check(ship_t *s)
 {
     if (s->finished || s->dead || g_state == ST_COUNT)
@@ -2172,6 +2201,7 @@ static void laps_check(ship_t *s)
             g_state = ST_FINISH;
             g_state_t = 0;
             s->human = false;      /* the computer brings it home */
+            save_spent();
         }
     }
 }
@@ -2352,12 +2382,16 @@ static void update(const input_t *in, float dt)
         }
         if (g_state_t >= 3.f) {
             g_state = ST_RACE;
-            g_race_t = 0;
             note("GO", 1.f);
-            /* a launch boost for full thrust at the start */
-            for (int i = 0; i < NSHIPS; i++)
-                if (g_ship[i].thrust > 0.9f)
-                    g_ship[i].va += g_ship[i].human ? 14.f : 6.f + frand() * 8.f;
+            /* a continued race keeps its clock and has no launch boost */
+            if (!g_resumed) {
+                g_race_t = 0;
+                /* a launch boost for full thrust at the start */
+                for (int i = 0; i < NSHIPS; i++)
+                    if (g_ship[i].thrust > 0.9f)
+                        g_ship[i].va += g_ship[i].human ? 14.f : 6.f + frand() * 8.f;
+            }
+            g_resumed = false;
         }
     }
     if (g_state == ST_RACE || g_state == ST_FINISH || g_state == ST_RESULTS)
@@ -2404,6 +2438,7 @@ static void update(const input_t *in, float dt)
     if (g_state == ST_RACE && pl->dead && pl->dead_t > 0.f) {
         g_state = ST_FINISH;
         g_state_t = 0;
+        save_spent();
     }
     if (g_state == ST_FINISH && g_state_t > 3.5f) {
         g_state = ST_RESULTS;
@@ -2586,14 +2621,20 @@ static void bg_row(uint16_t *row, int y, int w, void *ctx)
 /* how far the track and scenery are drawn: eased down when the frame rate drops, back up when it recovers.
    The distances of the detailed ships and the detailed track shrink in proportion. */
 static float g_view = 520.f;
+/* High FPS: a shorter reach, and the detailed ships and track at half the distance */
+static float view_max(void) { return g_quality ? 400.f : 520.f; }
+static float lod_k(void) { return g_view / 520.f * (g_quality ? 0.5f : 1.f); }
 static void view_adapt(float fps)
 {
+    float vmax = view_max();
+    if (g_view > vmax)
+        g_view = vmax;
     if (fps <= 0)
         return;
     if (fps < 55.f)
         g_view = fmaxf(280.f, g_view - 20.f);
     else if (fps > 59.f)
-        g_view = fminf(520.f, g_view + 10.f);
+        g_view = fminf(vmax, g_view + 10.f);
 }
 
 static bool in_view(const float *c, float r, float maxd, const float *cp, const float *fwd, const float *right, float tanx)
@@ -2618,7 +2659,7 @@ static void draw_ship(e3d_t *e, const ship_t *s, const float *cp)
     float dx = s->pos[0] - cp[0], dy = s->pos[1] - cp[1], dz = s->pos[2] - cp[2];
     float d2 = dx * dx + dy * dy + dz * dz;
     /* the detailed model near the camera (a few hundred triangles), the simple one further off */
-    float hd = SHIP_HI_DIST * g_view / 520.f;   /* shrinks with the draw distance on a slow frame */
+    float hd = SHIP_HI_DIST * lod_k();   /* shrinks with the draw distance on a slow frame */
     const e3d_mesh *mesh = d2 < hd * hd ? m_ship_hi[s->team] : m_ship[s->team];
     draw_obj(e, mesh, &m, s->dead ? 0x202024 : flash ? 0xFFFFFF : -1, E3D_NO_SHADOW);
     bool near = dx * dx + dz * dz < 140.f * 140.f;
@@ -2680,12 +2721,12 @@ static void draw_scene(e3d_t *e)
         const chunk_t *k = &g_chunk[i];
         if (in_view(k->c, k->r, g_view, cp, fwd, right, tanx)) {
             float d[3] = { k->c[0] - cp[0], k->c[1] - cp[1], k->c[2] - cp[2] };
-            int lod = sqrtf(v3_dot(d, d)) - k->r > NEAR_TRACK * g_view / 520.f ? 1 : 0;
+            int lod = sqrtf(v3_dot(d, d)) - k->r > NEAR_TRACK * lod_k() ? 1 : 0;
             draw_obj(e, k->road[lod], &id, -1, E3D_NO_SHADOW);
             draw_obj(e, k->rneon[lod], &id, -1, E3D_UNLIT | E3D_NO_SHADOW);
         }
         /* the city is big boxes, many behind each other: drawn near, the sky's skyline beyond */
-        float sv = fminf(SCEN_VIEW, g_view);
+        float sv = fminf(g_quality ? SCEN_VIEW * 0.8f : SCEN_VIEW, g_view);
         if (k->scen && in_view(k->scen->center, k->scen->radius, sv, cp, fwd, right, tanx))
             draw_obj(e, k->scen, &id, -1, E3D_NO_SHADOW | E3D_FLAT);   /* boxes: flat looks the same */
         if (k->sneon && in_view(k->sneon->center, k->sneon->radius, sv, cp, fwd, right, tanx))
@@ -2894,8 +2935,16 @@ static void draw_results(uint16_t *px)
 static void draw_title(uint16_t *px)
 {
     uint16_t neon = rgb565(g_td->neon), neon2 = rgb565(g_td->neon2);
-    text_at(px, (W - text_w("SKYRIFT", 6)) / 2 + 2, 26 + 2, "SKYRIFT", neon2, 6);
-    text_c(px, 26, "SKYRIFT", 0xFFFF, 6);
+    static e3d_sprite s_logo;
+    static bool s_logo_ok;
+    if (!s_logo_ok)
+        s_logo_ok = e3d_sprite_from_blob(&s_logo, logo, sizeof logo);
+    if (s_logo_ok)
+        e3d_sprite_draw(px, W, W, H, (W - s_logo.w) / 2, 8, &s_logo);
+    else {
+        text_at(px, (W - text_w("SKYRIFT", 6)) / 2 + 2, 26 + 2, "SKYRIFT", neon2, 6);
+        text_c(px, 26, "SKYRIFT", 0xFFFF, 6);
+    }
     text_c(px, 76, "ANTI-GRAVITY RACING LEAGUE", neon, 1);
     char line[64], a[16], b[16];
     shade_box(px, 0, H - 58, W, 58);
@@ -2905,6 +2954,10 @@ static void draw_title(uint16_t *px)
     fmt_time(b, sizeof(b), g_rec[g_track_i][g_class][1]);
     snprintf(line, sizeof(line), "BEST LAP %s   BEST RACE %s", a, b);
     text_c(px, H - 38, line, rgb565(0xFFE060), 1);
+    if (g_save_lap >= 0) {
+        snprintf(line, sizeof(line), "SAVED RACE  LAP %d", g_save_lap + 1);
+        text_c(px, H - 72, line, neon2, 1);
+    }
     if ((int)(g_state_t * 2.f) & 1)
         text_c(px, H - 20, "PRESS A TO RACE", neon, 2);
 }
@@ -3001,7 +3054,7 @@ static void draw_hud(uint16_t *px, float fps)
         }
     }
     if (g_show_fps) {
-        snprintf(buf, sizeof(buf), "%.0f FPS", (double)fps);
+        snprintf(buf, sizeof(buf), "%.0f FPS%s", (double)fps, g_quality ? "  FAST" : "");
         text_c(px, H - 10, buf, dim, 1);
     }
 }
@@ -3020,6 +3073,18 @@ static void apply_look(e3d_t *e)
     /* no engine fog: it costs about 40 cycles for every pixel with something on it (5 ms a
      * frame here); the sky and the ground below are hazed by the background rows */
     par->fog_density = 0.f;
+    par->dither = g_dither != 0;
+}
+
+/* the Mode and Dither settings, on the engine; between frames */
+static void apply_quality(e3d_t *e)
+{
+    if (!e)
+        return;
+    e3d_set_quality(e, g_quality ? E3D_QUALITY_FAST : E3D_QUALITY_STANDARD);
+    e3d_params_get(e)->dither = g_dither != 0;
+    if (g_view > view_max())
+        g_view = view_max();
 }
 
 static bool track_build(void)
@@ -3048,6 +3113,124 @@ static bool track_switch(int t)
     if (g_e)
         apply_look(g_e);
     return ok;
+}
+
+/* ── The saved race ────────────────────────────────────────────────────────
+ * "SKYRIFT 1", then the race (track, class, laps, team, race time in ms), then a line per ship:
+ * distance and position along the track (cm), across (cm), yaw, energy, weapon, laps done, lap
+ * start, best and last lap, out / finished and the finish time (ms), the computer's skill and line. */
+static void save_peek(void)
+{
+    g_save_lap = -1;
+    FILE *f = fopen(SAVE_PATH, "r");
+    if (!f)
+        return;
+    int t, c, l, tm, lap;
+    if (fscanf(f, "SKYRIFT 1 track %d class %d laps %d team %d race %*d ship %*d %*d %*d %*d %*d %*d %d", &t, &c, &l,
+               &tm, &lap) == 5 &&
+        lap >= 0 && lap < l)
+        g_save_lap = lap;
+    fclose(f);
+}
+
+static bool save_race(void)
+{
+    if (g_state != ST_RACE && g_state != ST_COUNT)
+        return false;
+    if (PLAYER->dead || PLAYER->finished)
+        return false;
+    mkdir("/sd/data", 0777);
+    mkdir(DATA_DIR, 0777);
+    FILE *f = fopen(SAVE_PATH, "w");
+    if (!f) {
+        papp_log("skyrift: cannot write %s\n", SAVE_PATH);
+        return false;
+    }
+    fprintf(f, "SKYRIFT 1 track %d class %d laps %d team %d race %d\n", g_track_i, g_class, g_laps, g_team,
+            (int)(g_race_t * 1000.f));
+    for (int i = 0; i < NSHIPS; i++) {
+        const ship_t *s = &g_ship[i];
+        fprintf(f, "ship %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d\n", (int)(s->dist * 100.0), (int)(s->u * 100.f),
+                (int)(s->x * 100.f), (int)(s->yaw * 1000.f), (int)(s->energy * 10.f), s->weapon, s->lap,
+                (int)(s->lap_start * 1000.f), (int)(s->best_lap * 1000.f), (int)(s->last_lap * 1000.f),
+                s->dead ? 1 : 0, s->finished ? 1 : 0, (int)(s->finish_t * 1000.f), (int)(s->skill * 10000.f),
+                (int)(s->line_off * 1000.f));
+    }
+    bool ok = fclose(f) == 0;
+    if (ok)
+        g_save_lap = PLAYER->lap;
+    papp_log("skyrift: %s at lap %d, race %.2f s\n", ok ? "saved" : "could not save", PLAYER->lap + 1, (double)g_race_t);
+    return ok;
+}
+
+typedef struct { int d, u, x, yaw, en, wpn, lap, ls, best, last, dead, fin, ft, skill, line; } save_ship_t;
+
+static bool load_race(void)
+{
+    FILE *f = fopen(SAVE_PATH, "r");
+    if (!f)
+        return false;
+    int t, c, l, tm, rt;
+    save_ship_t ss[NSHIPS];
+    bool ok = fscanf(f, "SKYRIFT 1 track %d class %d laps %d team %d race %d", &t, &c, &l, &tm, &rt) == 5 && t >= 0 &&
+              t < NTRACKS && c >= 0 && c < NCLASSES && l >= 1 && l <= 9 && tm >= 0 && tm < NSHIPS && rt >= 0;
+    for (int i = 0; ok && i < NSHIPS; i++) {
+        save_ship_t *q = &ss[i];
+        ok = fscanf(f, " ship %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d", &q->d, &q->u, &q->x, &q->yaw, &q->en, &q->wpn,
+                    &q->lap, &q->ls, &q->best, &q->last, &q->dead, &q->fin, &q->ft, &q->skill, &q->line) == 15 &&
+             q->wpn >= 0 && q->wpn < NWPN && q->lap >= 0 && q->lap <= l && q->en >= 0 && q->en <= 1000;
+    }
+    fclose(f);
+    if (!ok || ss[0].dead || ss[0].fin || ss[0].lap >= l) {
+        papp_log("skyrift: the saved race is damaged\n");
+        return false;
+    }
+    if (t != g_track_i && !track_switch(t)) {
+        papp_log("skyrift: out of memory building %s\n", k_track[t].name);
+        track_switch(0);
+        return false;
+    }
+    g_class = c;
+    g_cl = &k_class[c];
+    g_laps = l;
+    g_team = tm;
+    race_reset();
+    for (int i = 0; i < NSHIPS; i++) {
+        ship_t *s = &g_ship[i];
+        const save_ship_t *q = &ss[i];
+        s->dist = (double)q->d / 100.0;
+        s->u = wrapu((float)q->u / 100.f);
+        s->x = (float)q->x / 100.f;              /* the walls hold it on the track */
+        s->yaw = clampf((float)q->yaw / 1000.f, -1.15f, 1.15f);
+        s->va = s->vl = s->yawrate = 0;          /* all go again from a standstill after the countdown */
+        s->energy = (float)q->en / 10.f;
+        s->weapon = q->wpn;
+        s->lap = q->lap;
+        s->lap_start = (float)q->ls / 1000.f;
+        s->best_lap = (float)q->best / 1000.f;
+        s->last_lap = (float)q->last / 1000.f;
+        s->dead = q->dead != 0;
+        s->dead_t = s->dead ? 5.f : 0;
+        s->finished = q->fin != 0;
+        s->finish_t = (float)q->ft / 1000.f;
+        if (i > 0) {
+            s->skill = (float)q->skill / 10000.f;
+            s->line_off = (float)q->line / 1000.f;
+        }
+        ship_pose(s, 0);
+    }
+    sort_places();
+    g_race_t = (float)rt / 1000.f;
+    g_state = ST_COUNT;
+    g_state_t = 0;
+    g_msg_t = 0;
+    g_resumed = true;
+    frame_t fr;
+    track_frame(PLAYER->u, &fr);
+    memcpy(g_cam_f, fr.t, sizeof(g_cam_f));
+    g_save_lap = PLAYER->lap;
+    papp_log("skyrift: continued %s at lap %d, race %.2f s\n", g_td->name, PLAYER->lap + 1, (double)g_race_t);
+    return true;
 }
 
 #ifndef SKY_HOST
@@ -3104,6 +3287,7 @@ static bool video_open(void)
         return false;
     e3d_set_background_rows(g_e, bg_row, NULL);
     apply_look(g_e);
+    apply_quality(g_e);
     papp_log("skyrift: drawing at %d x %d\n", W, H);
     return true;
 }
@@ -3134,16 +3318,36 @@ static int menu(const char *title, const char *const *items, int n)
     return r;
 }
 
+static const char *mode_item(void) { return g_quality ? "Mode: High FPS" : "Mode: Standard"; }
+static const char *dither_item(void) { return g_dither ? "Dither: On" : "Dither: Off"; }
+
 /* returns false to exit */
 static bool pause_menu(void)
 {
-    const char *const items[] = { "Resume", "Restart race", "Quit to title", "Exit game" };
-    int r = menu("Paused", items, 4);
-    if (r == 1)
-        start_race();
-    else if (r == 2)
-        start_attract();
-    return r != 3 && !papp_exit_requested();
+    enum { P_RESUME, P_SAVE, P_MODE, P_DITHER, P_RESTART, P_TITLE, P_EXIT };
+    for (;;) {
+        const char *const items[] = { "Resume", "Save race", mode_item(), dither_item(), "Restart race", "Quit to title",
+                                      "Exit game" };
+        int r = menu("Paused", items, 7);
+        if (r == P_MODE || r == P_DITHER) {
+            if (r == P_MODE)
+                g_quality = !g_quality;
+            else
+                g_dither = !g_dither;
+            apply_quality(g_e);
+            settings_io(true);
+            continue;
+        }
+        if (r == P_SAVE) {
+            bool ok = save_race();
+            bool any = (g_state == ST_RACE || g_state == ST_COUNT) && !PLAYER->dead && !PLAYER->finished;
+            note(ok ? "RACE SAVED" : any ? "COULD NOT SAVE" : "NOTHING TO SAVE", 1.5f);
+        } else if (r == P_RESTART)
+            start_race();
+        else if (r == P_TITLE)
+            start_attract();
+        return r != P_EXIT && !papp_exit_requested();
+    }
 }
 
 /* the title menu; returns false to exit */
@@ -3155,10 +3359,24 @@ static bool title_menu(void)
         snprintf(cls, sizeof(cls), "Class: %s", g_cl->name);
         snprintf(laps, sizeof(laps), "Laps: %d", g_laps);
         snprintf(team, sizeof(team), "Team: %s", k_team[g_team].name);
-        const char *items[7] = { "Start race", trk, cls, laps, team, "Settings", "Exit game" };
-        int r = menu("Skyrift", items, 7);
+        /* Continue first when a race is saved; the other rows keep their numbers below */
+        char cont[32];
+        snprintf(cont, sizeof(cont), "Continue (lap %d)", g_save_lap + 1);
+        bool has = g_save_lap >= 0;
+        const char *items[8] = { cont, has ? "New race" : "Start race", trk, cls, laps, team, "Settings", "Exit game" };
+        int r = menu("Skyrift", items + (has ? 0 : 1), has ? 8 : 7);
         if (r < 0)
             return !papp_exit_requested();
+        if (!has)
+            r++;
+        if (r == 0) {
+            if (load_race())
+                return true;
+            g_save_lap = -1;              /* damaged, or no memory for its track */
+            start_attract();
+            continue;
+        }
+        r--;                     /* 0 = start, 1 track .. 5 settings, 6 exit */
         if (r == 0) {
             start_race();
             return true;
@@ -3204,9 +3422,15 @@ static bool title_menu(void)
                 snprintf(ctl, sizeof(ctl), "Steering: %s", ctrl_name[g_ctrl]);
                 snprintf(thr, sizeof(thr), "Thrust: %s", g_autothrust ? "automatic" : "A / R2 / UP");
                 snprintf(res, sizeof(res), "Resolution: %d x %d", k_res[g_res][0], k_res[g_res][1]);
-                const char *ci[4] = { ctl, thr, res, "Back" };
-                int c = menu("Settings", ci, 4);
-                if (c == 0)
+                const char *ci[6] = { ctl, thr, res, mode_item(), dither_item(), "Back" };
+                int c = menu("Settings", ci, 6);
+                if (c == 3 || c == 4) {
+                    if (c == 3)
+                        g_quality = !g_quality;
+                    else
+                        g_dither = !g_dither;
+                    apply_quality(g_e);
+                } else if (c == 0)
                     g_ctrl = (g_ctrl + 1) % NCTRL;
                 else if (c == 1)
                     g_autothrust = !g_autothrust;
@@ -3226,6 +3450,7 @@ static bool title_menu(void)
 
 int main(int argc, char **argv)
 {
+    bool savetest = false, cont = false;
     settings_io(false);
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "auto"))
@@ -3240,6 +3465,14 @@ int main(int argc, char **argv)
             g_laps = (int)clampf((float)atoi(argv[++i]), 1, 9);
         else if (!strcmp(argv[i], "res") && i + 1 < argc)
             g_res = (int)clampf((float)atoi(argv[++i]), 0, NRES - 1);
+        else if (!strcmp(argv[i], "hifps"))
+            g_quality = 1;
+        else if (!strcmp(argv[i], "dither"))
+            g_dither = 1;
+        else if (!strcmp(argv[i], "savetest"))
+            g_auto = savetest = true;
+        else if (!strcmp(argv[i], "continue"))
+            cont = true;
     }
     g_td = &k_track[g_track_i];
     g_cl = &k_class[g_class];
@@ -3262,6 +3495,7 @@ int main(int argc, char **argv)
         return 1;
     }
     records_io(false);
+    save_peek();
 
     g_snd_lock = papp_mutex_create(false);
     papp_audio_cfg_t acfg = { .rate = SR, .channels = 1, .format = PAPP_AUDIO_S16, .latency_ms = 60 };
@@ -3273,10 +3507,12 @@ int main(int argc, char **argv)
         g_snd = NULL;
     }
 
-    if (g_auto)
-        start_race();
-    else
-        start_attract();
+    if (!(cont && g_save_lap >= 0 && load_race())) {
+        if (g_auto)
+            start_race();
+        else
+            start_attract();
+    }
     papp_log("skyrift: running%s, %s, %s class, %d laps\n", g_auto ? " (auto)" : "", g_td->name, g_cl->name, g_laps);
 
     int cur = 0, frames = 0;
@@ -3319,6 +3555,11 @@ int main(int argc, char **argv)
         }
         if (g_auto && g_state == ST_RESULTS && g_state_t > 6.f)
             start_race();
+        if (savetest && g_state == ST_RACE && g_race_t > 10.f) {
+            /* test: save about 10 s into the race, then leave */
+            papp_log("skyrift: savetest: %s\n", save_race() ? "saved" : "could not save");
+            break;
+        }
         update(&in, dt);
 
         uint16_t *px = g_fb[cur];

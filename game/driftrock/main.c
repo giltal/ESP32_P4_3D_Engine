@@ -17,6 +17,9 @@
  * in /sd/data/driftrock/save.txt; "Load game" (pause menu) and "Continue" (title
  * screen) bring it back. One slot; it stays after a game over.
  *
+ * Settings: the pause menu's MODE (standard / high fps) and DITHER rows, kept in
+ * /sd/data/driftrock/settings.txt (quality=0/1, dither=0/1). High FPS also halves the sparks.
+ *
  * Pad: left/right (or the stick) turn, up, A or R1 thrusts, B or X fires (hold
  * for a stream), down, Y or L1 jumps to hyperspace, START or SELECT pauses.
  * Touch: touch the field and the ship turns to that point and fires; the THRUST
@@ -24,10 +27,13 @@
  *
  * Arguments: `auto` = the computer plays (attract mode, for testing),
  *            `wave N` = start at wave N, `icon` = a still close-up for the icon,
- *            `saucer` = a saucer at once (for testing).
+ *            `saucer` = a saucer at once (for testing), `hifps` = start in High FPS mode,
+ *            `dither` = dithering on.
  */
 #include "papp/papp.h"
 #include "e3d.h"
+#include "e3d_sprite.h"
+#include "logo.h"   /* the title logo */
 #include "../common/gmenu.h"
 
 #include <math.h>
@@ -515,6 +521,9 @@ static float   g_hyper_t;               /* > 0: in hyperspace */
 static float   g_fire_cd, g_trail_t, g_thrust_snd, g_beat_t;
 static int     g_beat_n;
 static bool    g_auto, g_icon, g_saucer_test;
+static int     g_quality;                /* 0 = standard, 1 = high fps (E3D_QUALITY_FAST) */
+static bool    g_dither;                 /* ordered dithering of smooth shading */
+static e3d_t  *g_e;
 
 static uint32_t mix_rgb(uint32_t a, uint32_t b, float t)
 {
@@ -547,6 +556,8 @@ static float dist2w(float x0, float z0, float x1, float z1)
 /* ── Effects ─────────────────────────────────────────────────────────────── */
 static void spawn_parts(float x, float y, float z, float vx, float vz, uint32_t rgb, int n, float speed, bool hot)
 {
+    if (g_quality)
+        n = (n + 1) / 2;                 /* high fps: half the sparks */
     for (int k = 0, i = 0; k < MAX_PARTS && i < n; k++) {
         spark_t *s = &g_part[k];
         if (s->life > 0)
@@ -632,6 +643,37 @@ static void hiscore_io(bool save)
             fclose(f);
         }
     }
+}
+
+/* the settings: MODE (quality) and DITHER */
+static void settings_io(bool save)
+{
+    const char *path = "/sd/data/driftrock/settings.txt";
+    if (save) {
+        mkdir("/sd/data", 0777);
+        mkdir("/sd/data/driftrock", 0777);
+        FILE *f = fopen(path, "w");
+        if (f) {
+            fprintf(f, "quality=%d\ndither=%d\n", g_quality, g_dither ? 1 : 0);
+            fclose(f);
+        }
+    } else {
+        FILE *f = fopen(path, "r");
+        if (f) {
+            int v;
+            if (fscanf(f, "quality=%d ", &v) == 1)
+                g_quality = v ? 1 : 0;
+            if (fscanf(f, "dither=%d", &v) == 1)
+                g_dither = v != 0;
+            fclose(f);
+        }
+    }
+}
+
+static void apply_quality(e3d_t *e)
+{
+    e3d_set_quality(e, g_quality ? E3D_QUALITY_FAST : E3D_QUALITY_STANDARD);
+    e3d_params_get(e)->dither = g_dither;
 }
 
 /* ── Rocks ───────────────────────────────────────────────────────────────── */
@@ -1709,6 +1751,17 @@ static void draw_touch_buttons(uint16_t *px, bool thrust, bool hyper)
     text_at(px, TB_X + (TB_W - 29) / 2, TB_HYP_Y + 11, "HYPER", hyper ? 0x07FF : 0xBDF7, 1);
 }
 
+/* the title logo: a sprite made by tools/make_logo.py and tools/make_sprite.py, centred where
+ * the title text of that scale would be; false if it cannot be used (then draw the text) */
+static bool title_logo(uint16_t *px, int stride, int w, int h, int y, int scale, const uint8_t *blob, size_t n)
+{
+    e3d_sprite s;
+    if (!e3d_sprite_from_blob(&s, blob, n) || s.w > w)
+        return false;
+    e3d_sprite_draw(px, stride, w, h, (w - s.w) / 2, y - (s.h - 7 * scale) / 2, &s);
+    return true;
+}
+
 static void draw_hud(uint16_t *px)
 {
     char line[48];
@@ -1743,7 +1796,8 @@ static void draw_hud(uint16_t *px)
     switch (g_state) {
     case ST_TITLE:
         shade(px, 52, 196);
-        text_c(px, 64, "DRIFTROCK", 0xFFFF, 4);
+        if (!title_logo(px, W, W, H, 64, 4, logo, sizeof logo))
+            text_c(px, 64, "DRIFTROCK", 0xFFFF, 4);
         text_c(px, 102, "BREAK THE ROCKS - MIND THE SAUCERS", 0xFE60, 1);
         if (((int)(g_t * 2.f)) & 1)
             text_c(px, 124, "PRESS A OR TAP TO PLAY", 0xFFFF, 1);
@@ -1839,10 +1893,21 @@ static int menu(const char *title, const char *const *items, int n)
 /* returns false to exit */
 static bool pause_menu(void)
 {
-    enum { M_RESUME, M_SAVE, M_LOAD, M_SAVE_EXIT, M_RESTART, M_EXIT };
-    static const char *const items[] = { "Resume", "Save game", "Load game", "Save and exit", "Restart", "Exit" };
+    enum { M_RESUME, M_MODE, M_DITHER, M_SAVE, M_LOAD, M_SAVE_EXIT, M_RESTART, M_EXIT };
+    static const char *const onoff[] = { "OFF", "ON" };
+    static const char *const modes[] = { "STANDARD", "HIGH FPS" };
+    int q = g_quality, di = g_dither;
+    gm_row_t rows[] = { GM_ACT("RESUME"), GM_OPT("MODE", modes, 2, &q), GM_OPT("DITHER", onoff, 2, &di), GM_ACT("SAVE GAME"),
+                        GM_ACT("LOAD GAME"), GM_ACT("SAVE AND EXIT"), GM_ACT("RESTART"), GM_ACT("EXIT") };
     g_thrusting = false;
-    int r = menu("Driftrock", items, 6);
+    int r = menu_rows("DRIFTROCK", rows, 8);
+    if (q != g_quality || di != g_dither) {
+        g_quality = q;
+        g_dither = di;
+        if (g_e)
+            apply_quality(g_e);
+        settings_io(true);
+    }
     if (r == M_SAVE || r == M_SAVE_EXIT) {
         bool ok = save_game();
         note(ok ? "GAME SAVED" : g_state == ST_OVER || g_state == ST_TITLE || g_lives <= 0 ? "NOTHING TO SAVE"
@@ -1977,6 +2042,7 @@ static void icon_scene(void)
 int main(int argc, char **argv)
 {
     int start_wave = 0;
+    settings_io(false);
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "auto"))
             g_auto = true;
@@ -1986,6 +2052,10 @@ int main(int argc, char **argv)
             g_icon = true;
         else if (!strcmp(argv[i], "wave") && i + 1 < argc)
             start_wave = atoi(argv[++i]) - 1;
+        else if (!strcmp(argv[i], "hifps"))
+            g_quality = 1;
+        else if (!strcmp(argv[i], "dither"))
+            g_dither = true;
     }
     if (start_wave < 0)
         start_wave = 0;
@@ -2016,6 +2086,8 @@ int main(int argc, char **argv)
     par->diffuse = 0.95f;
     par->specular = 0.30f;
     par->shininess = 12.f;
+    g_e = e;
+    apply_quality(e);
 
     g_snd_lock = papp_mutex_create(false);
     papp_audio_cfg_t acfg = { .rate = SR, .channels = 1, .format = PAPP_AUDIO_S16, .latency_ms = 60 };

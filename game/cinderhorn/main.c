@@ -32,12 +32,25 @@
  *   Touch: the left half is a stick (where the finger lands), the right half's
  *          bottom row is JUMP / FIRE / DASH, the top-right corner pauses.
  *
- * Records and settings: /sd/data/cinderhorn/.
+ * Settings (Settings on the title or in the pause menu): resolution, camera turn,
+ * music, Mode (standard / high FPS: the engine's fast quality plus a shorter view
+ * distance) and Dither (smooth shading without colour bands).
+ *
+ * Records and settings: /sd/data/cinderhorn/ (records.txt, settings.txt).
+ * Save game: "Save game" in the pause menu writes /sd/data/cinderhorn/save.txt (the
+ * world, the time, hearts, gems, the gems taken, creatures, urns, chests, berries,
+ * beacons lit and the dragon's last safe place); "Continue" on the title brings it
+ * back after a short wait. Clearing that world spends the save.
  * Arguments: `auto` = the computer plays (testing), `fps` = the frame rate,
- *            `level N`, `res N` (0 = the display's size, 1..3 = 384, 300, 240 rows).
+ *            `level N`, `res N` (0 = the display's size, 1..3 = 384, 300, 240 rows),
+ *            `hifps` = start in high FPS mode, `dither` = dithering on,
+ *            `savetest` = play (with `auto`), save after about 10 s and exit,
+ *            `continue` = load the save at the start and play on.
  */
 #include "papp/papp.h"
 #include "e3d.h"
+#include "e3d_sprite.h"
+#include "logo.h"   /* the title logo */
 
 #include <math.h>
 #include <stdio.h>
@@ -1684,10 +1697,11 @@ static void free_world(void)
 enum { ST_TITLE, ST_PLAY, ST_DONE };
 static int g_state;
 static float g_state_t, g_time, g_clock;      /* time in the state, play time, total time */
+static float g_hold;                          /* a short wait before play goes on (after Continue) */
 static bool g_auto, g_show_fps;
 
 #define MAX_GEMS 360
-typedef struct { float p[3], v[3]; uint8_t type, state; float t; } gem_t;   /* state: 0 none, 1 resting, 2 popping, 3 flying in */
+typedef struct { float p[3], v[3]; uint8_t type, state; float t; int16_t src; } gem_t;   /* state: 0 none, 1 resting, 2 popping, 3 flying in; src: the level's gem number, -1 = dropped */
 static gem_t g_gem[MAX_GEMS];
 static int g_gem_total, g_gem_got;            /* values */
 static uint8_t g_ai_skip[MAX_GEMS];           /* gems the computer player gave up on */
@@ -1812,7 +1826,7 @@ static float support_h(float x, float z, float feet, int *plat)
     return h;
 }
 
-static void add_gem(float x, float y, float z, int type, bool pop)
+static gem_t *add_gem(float x, float y, float z, int type, bool pop)
 {
     for (int i = 0; i < MAX_GEMS; i++) {
         gem_t *g = &g_gem[i];
@@ -1820,6 +1834,7 @@ static void add_gem(float x, float y, float z, int type, bool pop)
             continue;
         v3_set(g->p, x, y, z);
         g->type = (uint8_t)type;
+        g->src = -1;
         g->t = frand() * 6.f;
         if (pop) {
             g->state = 2;
@@ -1829,8 +1844,9 @@ static void add_gem(float x, float y, float z, int type, bool pop)
             g->state = 1;
             v3_set(g->v, 0, 0, 0);
         }
-        return;
+        return g;
     }
+    return NULL;
 }
 static void drop_gems(const float *p, int amber, int emerald, int sapphire, int star)
 {
@@ -1901,14 +1917,18 @@ static void level_reset(void)
     memset(g_part, 0, sizeof(g_part));
     memset(g_ai_skip, 0, sizeof(g_ai_skip));
     g_gem_total = g_gem_got = 0;
-    /* gems on the lines */
+    g_hold = 0;
+    /* gems on the lines, numbered for the save game */
+    int src = 0;
     for (int i = 0; i < L->ngems; i++) {
         const gemline_t *g = &L->gems[i];
         for (int k = 0; k < g->n; k++) {
             float t = g->n > 1 ? (float)k / (float)(g->n - 1) : 0;
             float x = lerpf(g->x0, g->x1, t), z = lerpf(g->z0, g->z1, t);
             float y = g->y0 > 0 ? lerpf(g->y0, g->y1, t) : support_h(x, z, 100.f, NULL) + 0.85f;
-            add_gem(x, y, z, g->type, false);
+            gem_t *gm = add_gem(x, y, z, g->type, false);
+            if (gm)
+                gm->src = (int16_t)src++;
             g_gem_total += k_gem_value[g->type];
         }
     }
@@ -2765,6 +2785,8 @@ static input_t ai_input(float dt)
     return in;
 }
 
+static void save_spend(int level);
+
 static void update(const input_t *in, float dt)
 {
     g_state_t += dt;
@@ -2773,7 +2795,10 @@ static void update(const input_t *in, float dt)
         g_msg_t -= dt;
     plats_step();
     input_t none = { 0 };
-    if (g_state == ST_PLAY) {
+    if (g_state == ST_PLAY && g_hold > 0) {
+        g_hold -= dt;          /* after Continue: the world waits a moment */
+        in = &none;
+    } else if (g_state == ST_PLAY) {
         g_time += dt;
         player_step(in, dt);
         for (int i = 0; i < g_nen; i++)
@@ -2796,6 +2821,7 @@ static void update(const input_t *in, float dt)
                     if (g_unlocked < g_level + 2 && g_level + 1 < NLEVELS)
                         g_unlocked = g_level + 2;
                 }
+                save_spend(g_level);
             }
         }
     } else if (g_state == ST_TITLE) {
@@ -3045,6 +3071,10 @@ static void bg_row(uint16_t *row, int y, int w, void *ctx)
 static float g_view = 210.f;
 #define VIEW_MAX 210.f
 #define VIEW_MIN 120.f
+#define VIEW_FAST 160.f          /* the farthest in high FPS mode */
+static int g_quality;            /* 0 standard, 1 high FPS (E3D_QUALITY_FAST) */
+static bool g_dither;
+static float view_max(void) { return g_quality ? VIEW_FAST : VIEW_MAX; }
 static void view_adapt(float fps)
 {
     if (fps <= 0)
@@ -3052,7 +3082,8 @@ static void view_adapt(float fps)
     if (fps < 50.f)
         g_view = fmaxf(VIEW_MIN, g_view - 15.f);
     else if (fps > 58.f)
-        g_view = fminf(VIEW_MAX, g_view + 8.f);
+        g_view = fminf(view_max(), g_view + 8.f);
+    g_view = fminf(view_max(), g_view);
 }
 
 static float s_fwd[3], s_right[3], s_tanx, s_tany;
@@ -3371,6 +3402,14 @@ static void scene_setup(e3d_t *e)
     background_frame(cam, focal);
 }
 
+/* the Mode and Dither settings; again whenever the engine or its params are made anew */
+static void apply_quality(e3d_t *e)
+{
+    e3d_set_quality(e, g_quality ? E3D_QUALITY_FAST : E3D_QUALITY_STANDARD);
+    e3d_params_get(e)->dither = g_dither;
+    g_view = fminf(view_max(), g_view);
+}
+
 static void apply_look(e3d_t *e)
 {
     e3d_params *par = e3d_params_get(e);
@@ -3382,6 +3421,7 @@ static void apply_look(e3d_t *e)
     /* no engine fog: it costs about 40 cycles for every pixel with something on it (3 ms a
      * frame here); the sky and the sea are hazed by the background rows */
     par->fog_density = 0.f;
+    apply_quality(e);
     make_background();
 }
 
@@ -3474,12 +3514,24 @@ static void fmt_time(char *out, size_t n, float t)
     snprintf(out, n, "%d:%02d", s / 60, s % 60);
 }
 
+/* the title logo: a sprite made by tools/make_logo.py and tools/make_sprite.py, centred where
+ * the title text of that scale would be; false if it cannot be used (then draw the text) */
+static bool title_logo(uint16_t *px, int stride, int w, int h, int y, int scale, const uint8_t *blob, size_t n)
+{
+    e3d_sprite s;
+    if (!e3d_sprite_from_blob(&s, blob, n) || s.w > w)
+        return false;
+    e3d_sprite_draw(px, stride, w, h, (w - s.w) / 2, y - (s.h - 7 * scale) / 2, &s);
+    return true;
+}
+
 static void draw_title(uint16_t *px)
 {
     int ts = g_ts;
     char buf[64];
     int big = ts * 4;
-    text_c(px, H / 7, "CINDERHORN", rgb565(0xFFB040), big);
+    if (big != 4 || !title_logo(px, W, W, H, H / 7, big, logo, sizeof logo))
+        text_c(px, H / 7, "CINDERHORN", rgb565(0xFFB040), big);
     text_c(px, H / 7 + big * 9, "A LITTLE DRAGON - THREE WORLDS", rgb565(0xFFF0D0), ts);
     if (((int)(g_state_t * 2.f) & 1) == 0)
         text_c(px, H - H / 5, "PRESS A", rgb565(0xFFFFFF), ts * 2);
@@ -3542,6 +3594,10 @@ static void draw_hud(uint16_t *px, float fps)
         }
         if (g_state == ST_DONE)
             draw_done(px);
+        if (g_state == ST_PLAY && g_hold > 0) {
+            snprintf(buf, sizeof(buf), "READY  %d", (int)ceilf(g_hold));
+            text_c(px, H / 2 - ts * 7, buf, rgb565(0xFFFFFF), ts * 2);
+        }
         if (g_lit == 4 && g_state == ST_PLAY) {
             /* a pointer to the portal along the bottom */
             float dx = g_portal_p[0] - P.p[0], dz = g_portal_p[2] - P.p[2];
@@ -3602,7 +3658,8 @@ static void settings_io(bool save)
         mkdir(DATA_DIR, 0777);
         FILE *f = fopen(SET_PATH, "w");
         if (f) {
-            fprintf(f, "res=%d\ninvert=%d\nmusic=%d\nlevel=%d\n", g_res, g_cam_invert ? 1 : 0, s_music_on ? 1 : 0, g_level);
+            fprintf(f, "res=%d\ninvert=%d\nmusic=%d\nlevel=%d\nquality=%d\ndither=%d\n", g_res, g_cam_invert ? 1 : 0,
+                    s_music_on ? 1 : 0, g_level, g_quality, g_dither ? 1 : 0);
             fclose(f);
         }
     } else {
@@ -3612,10 +3669,106 @@ static void settings_io(bool save)
             if (fscanf(f, "res=%d ", &v) == 1 && v >= 0 && v < NRES) g_res = v;
             if (fscanf(f, "invert=%d ", &v) == 1) g_cam_invert = v != 0;
             if (fscanf(f, "music=%d ", &v) == 1) s_music_on = v != 0;
-            if (fscanf(f, "level=%d", &v) == 1 && v >= 0 && v < NLEVELS) g_level = v;
+            if (fscanf(f, "level=%d ", &v) == 1 && v >= 0 && v < NLEVELS) g_level = v;
+            /* older files end here */
+            if (fscanf(f, "quality=%d ", &v) == 1) g_quality = v != 0;
+            if (fscanf(f, "dither=%d", &v) == 1) g_dither = v != 0;
             fclose(f);
         }
     }
+}
+
+/* ── Save game ─────────────────────────────────────────────────────────────
+ * save.txt: "CINDERHORN SAVE 1", then key=value lines: the world, the play time, hearts,
+ * the gem count, the dragon's last safe place and heading, and 0/1 strings for the
+ * level's gems (1 = taken), beacons, creatures, urns and chests, berries (1 = still
+ * there); then one "drop=" line per dropped gem not yet picked up. */
+#define SAVE_PATH DATA_DIR "/save.txt"
+#define SAVE_HEAD "CINDERHORN SAVE 1"
+static int g_save_level = -1;        /* the world of the save on the card, -1 = none */
+
+/* the number of the level's own gems, as level_reset numbers them */
+static int level_gem_count(void)
+{
+    int n = 0;
+    for (int i = 0; i < g_lv->ngems; i++)
+        n += g_lv->gems[i].n;
+    return n < MAX_GEMS ? n : MAX_GEMS;
+}
+
+static void save_peek(void)
+{
+    g_save_level = -1;
+    FILE *f = fopen(SAVE_PATH, "r");
+    if (!f)
+        return;
+    char line[64];
+    int lv;
+    if (fgets(line, sizeof(line), f) && !strncmp(line, SAVE_HEAD, strlen(SAVE_HEAD)) && fscanf(f, " level=%d", &lv) == 1 &&
+        lv >= 0 && lv < NLEVELS)
+        g_save_level = lv;
+    fclose(f);
+}
+
+/* clearing the saved world spends the save */
+static void save_spend(int level)
+{
+    if (g_auto || level != g_save_level)
+        return;
+    remove(SAVE_PATH);
+    g_save_level = -1;
+}
+
+static bool save_game(void)
+{
+    if (g_state != ST_PLAY)
+        return false;
+    mkdir("/sd/data", 0777);
+    mkdir(DATA_DIR, 0777);
+    FILE *f = fopen(SAVE_PATH, "w");
+    if (!f) {
+        papp_log("cinderhorn: cannot write %s\n", SAVE_PATH);
+        return false;
+    }
+    /* gems on their way into the dragon count as taken */
+    int got = g_gem_got, nsrc = level_gem_count();
+    static char taken[MAX_GEMS + 1];
+    memset(taken, '1', (size_t)nsrc);
+    taken[nsrc] = 0;
+    for (int i = 0; i < MAX_GEMS; i++) {
+        const gem_t *g = &g_gem[i];
+        if (!g->state)
+            continue;
+        if (g->state == 3)
+            got += k_gem_value[g->type];
+        else if (g->src >= 0 && g->src < nsrc)
+            taken[g->src] = '0';
+    }
+    fprintf(f, SAVE_HEAD "\nlevel=%d\ntime=%.2f\nhp=%d\ngems=%d\n", g_level, (double)g_time, P.hp > 0 ? P.hp : HP_MAX, got);
+    fprintf(f, "pos=%.2f %.2f %.2f %.3f\n", (double)P.safe[0], (double)P.safe[1], (double)P.safe[2], (double)P.yaw);
+    fprintf(f, "taken=%s\nbeacons=", taken);
+    for (int i = 0; i < 4; i++)
+        fputc(g_beacon[i].lit ? '1' : '0', f);
+    fprintf(f, "\nenemies=");
+    for (int i = 0; i < g_nen; i++)
+        fputc(g_en[i].alive ? '1' : '0', f);
+    fprintf(f, "\nboxes=");
+    for (int i = 0; i < g_nbox; i++)
+        fputc(g_box[i].alive ? '1' : '0', f);
+    fprintf(f, "\nberries=");
+    for (int i = 0; i < g_nberry; i++)
+        fputc(g_berry[i].alive ? '1' : '0', f);
+    fputc('\n', f);
+    for (int i = 0; i < MAX_GEMS; i++) {
+        const gem_t *g = &g_gem[i];
+        if ((g->state == 1 || g->state == 2) && g->src < 0)
+            fprintf(f, "drop=%d %.2f %.2f %.2f\n", g->type, (double)g->p[0], (double)g->p[1], (double)g->p[2]);
+    }
+    bool ok = fclose(f) == 0;
+    if (ok)
+        g_save_level = g_level;
+    papp_log("cinderhorn: %s %s, %.1f s, %d gems, %d beacons\n", ok ? "saved" : "could not save", g_lv->name, (double)g_time, got, g_lit);
+    return ok;
 }
 
 /* ── Input ─────────────────────────────────────────────────────────────── */
@@ -3767,6 +3920,7 @@ static bool video_open(void)
     if (!g_e)
         return false;
     e3d_set_background_rows(g_e, bg_row, NULL);
+    apply_quality(g_e);
     if (g_look)
         apply_look(g_e);
     papp_log("cinderhorn: drawing at %d x %d\n", W, H);
@@ -3815,27 +3969,161 @@ static bool change_world(int li)
     return true;
 }
 
+/* copies a string of 0s and 1s (at most n) */
+static void copy_bits(char *dst, int n, const char *src)
+{
+    int k = 0;
+    while (k < n && (src[k] == '0' || src[k] == '1')) {
+        dst[k] = src[k];
+        k++;
+    }
+    dst[k] = 0;
+}
+
+/* reads save.txt and puts its world back as it was, a moment before play goes on;
+ * false: no save, or one this version cannot read */
+static bool load_game(void)
+{
+    FILE *f = fopen(SAVE_PATH, "r");
+    if (!f)
+        return false;
+    static char line[MAX_GEMS + 32], taken[MAX_GEMS + 1];
+    static struct { int type; float p[3]; } drop[MAX_GEMS];
+    char bc[8] = "", en[MAX_EN + 1] = "", bx[MAX_BOX + 1] = "", be[MAX_BERRY + 1] = "";
+    int lv = -1, hp = 0, gems = -1, nd = 0;
+    float t = -1, pos[4] = { 0 };
+    bool head = false, have_pos = false;
+    taken[0] = 0;
+    while (fgets(line, sizeof(line), f)) {
+        line[strcspn(line, "\r\n")] = 0;
+        if (!head) {
+            head = !strcmp(line, SAVE_HEAD);
+            if (!head)
+                break;
+            continue;
+        }
+        int ty;
+        float x, y, z;
+        if (!strncmp(line, "level=", 6))
+            lv = atoi(line + 6);
+        else if (!strncmp(line, "time=", 5))
+            t = (float)atof(line + 5);
+        else if (!strncmp(line, "hp=", 3))
+            hp = atoi(line + 3);
+        else if (!strncmp(line, "gems=", 5))
+            gems = atoi(line + 5);
+        else if (!strncmp(line, "pos=", 4))
+            have_pos = sscanf(line + 4, "%f %f %f %f", &pos[0], &pos[1], &pos[2], &pos[3]) == 4;
+        else if (!strncmp(line, "taken=", 6))
+            copy_bits(taken, MAX_GEMS, line + 6);
+        else if (!strncmp(line, "beacons=", 8))
+            copy_bits(bc, 4, line + 8);
+        else if (!strncmp(line, "enemies=", 8))
+            copy_bits(en, MAX_EN, line + 8);
+        else if (!strncmp(line, "boxes=", 6))
+            copy_bits(bx, MAX_BOX, line + 6);
+        else if (!strncmp(line, "berries=", 8))
+            copy_bits(be, MAX_BERRY, line + 8);
+        else if (sscanf(line, "drop=%d %f %f %f", &ty, &x, &y, &z) == 4 && ty >= 0 && ty < NGEMS && nd < MAX_GEMS) {
+            drop[nd].type = ty;
+            v3_set(drop[nd].p, x, y, z);
+            nd++;
+        }
+    }
+    fclose(f);
+    if (!head || lv < 0 || lv >= NLEVELS || t < 0 || hp < 1 || hp > HP_MAX || gems < 0 || !have_pos || strlen(bc) != 4) {
+        papp_log("cinderhorn: the saved game is damaged or from another version\n");
+        return false;
+    }
+    if (!change_world(lv) || g_level != lv)
+        return false;
+    level_reset();
+    if ((int)strlen(taken) != level_gem_count() || (int)strlen(en) != g_nen || (int)strlen(bx) != g_nbox ||
+        (int)strlen(be) != g_nberry) {
+        papp_log("cinderhorn: the saved game does not fit %s\n", g_lv->name);
+        start_attract();
+        return false;
+    }
+    g_time = t;
+    P.hp = hp;
+    g_gem_got = gems;
+    for (int i = 0; i < MAX_GEMS; i++)
+        if (g_gem[i].state && g_gem[i].src >= 0 && taken[g_gem[i].src] == '1')
+            g_gem[i].state = 0;
+    for (int i = 0; i < nd; i++) {
+        gem_t *g = add_gem(drop[i].p[0], drop[i].p[1], drop[i].p[2], drop[i].type, false);
+        if (g)
+            g->p[1] = support_h(g->p[0], g->p[2], g->p[1] + 1.f, NULL) + 0.85f;
+    }
+    for (int i = 0; i < g_nen; i++)
+        if (en[i] == '0')
+            g_en[i].alive = 0;
+    for (int i = 0; i < g_nbox; i++)
+        if (bx[i] == '0')
+            g_box[i].alive = 0;
+    for (int i = 0; i < g_nberry; i++)
+        if (be[i] == '0')
+            g_berry[i].alive = false;
+    for (int i = 0; i < 4; i++)
+        if (bc[i] == '1') {
+            g_beacon[i].lit = true;
+            g_beacon[i].t = 10.f;
+            g_lit++;
+        }
+    if (g_lit == 4)
+        g_portal_t = 10.f;
+    float sp[3] = { pos[0], pos[1], pos[2] };
+    memcpy(P.safe, sp, sizeof(sp));
+    respawn_at(sp, pos[3]);
+    g_state = ST_PLAY;
+    g_state_t = 0;
+    g_hold = 2.f;
+    note(g_lv->name, 3.f);
+    papp_log("cinderhorn: continuing %s at %.1f s, %d gems, %d beacons\n", g_lv->name, (double)g_time, g_gem_got, g_lit);
+    return true;
+}
+
+static void settings_menu(void);
+
 /* returns false to exit */
 static bool pause_menu(void)
 {
-    const char *const items[] = { "Resume", "Restart world", "Quit to title", "Exit game" };
-    int r = menu("Paused", items, 4, 0);
-    if (r == 1)
+    enum { P_RESUME, P_SAVE, P_SETTINGS, P_RESTART, P_TITLE, P_EXIT };
+    const char *const items[] = { "Resume", "Save game", "Settings", "Restart world", "Quit to title", "Exit game" };
+    int r = menu("Paused", items, 6, 0);
+    if (r == P_SAVE)
+        note(save_game() ? "GAME SAVED" : "COULD NOT SAVE", 2.f);
+    else if (r == P_SETTINGS) {
+        settings_menu();
+        settings_io(true);
+    } else if (r == P_RESTART)
         start_play();
-    else if (r == 2)
+    else if (r == P_TITLE)
         start_attract();
-    return r != 3 && !papp_exit_requested();
+    return r != P_EXIT && !papp_exit_requested();
 }
 
 static void settings_menu(void)
 {
-    for (;;) {
-        char res[48], cam[32], mus[24];
+    for (int sel = 0;;) {
+        char res[48], cam[32], mus[24], mode[32], dit[24];
         snprintf(res, sizeof(res), "Resolution: %d x %d", k_res[g_res][0], k_res[g_res][1]);
         snprintf(cam, sizeof(cam), "Camera turn: %s", g_cam_invert ? "inverted" : "normal");
         snprintf(mus, sizeof(mus), "Music: %s", s_music_on ? "on" : "off");
-        const char *ci[4] = { res, cam, mus, "Back" };
-        int c = menu("Settings", ci, 4, 0);
+        snprintf(mode, sizeof(mode), "Mode: %s", g_quality ? "high FPS" : "standard");
+        snprintf(dit, sizeof(dit), "Dither: %s", g_dither ? "on" : "off");
+        const char *ci[6] = { res, cam, mus, mode, dit, "Back" };
+        int c = menu("Settings", ci, 6, sel);
+        sel = c > 0 ? c : 0;
+        if (c == 3 || c == 4) {
+            if (c == 3)
+                g_quality = !g_quality;
+            else
+                g_dither = !g_dither;
+            if (g_e)
+                apply_quality(g_e);     /* between frames: at once */
+            continue;
+        }
         if (c == 0) {
             int q = menu("Resolution", k_res_name, NRES, g_res);
             if (q >= 0 && q != g_res) {
@@ -3855,18 +4143,32 @@ static void settings_menu(void)
 static bool title_menu(void)
 {
     for (;;) {
-        char wld[48];
+        char wld[48], cont[48];
         snprintf(wld, sizeof(wld), "World: %s", k_levels[g_level]->name);
-        const char *items[5] = { "Play", wld, "Settings", "How to play", "Exit game" };
-        int r = menu("Cinderhorn", items, 5, 0);
+        /* Continue comes first when there is a saved game */
+        bool has_save = g_save_level >= 0;
+        if (has_save)
+            snprintf(cont, sizeof(cont), "Continue: %s", k_levels[g_save_level]->name);
+        const char *items[6] = { cont, "Play", wld, "Settings", "How to play", "Exit game" };
+        int r = menu("Cinderhorn", items + (has_save ? 0 : 1), has_save ? 6 : 5, 0);
         if (r < 0)
             return !papp_exit_requested();
+        if (!has_save)
+            r++;               /* the same numbers as with Continue */
         if (r == 0) {
+            if (load_game())
+                return true;
+            papp_ui_message("Continue", "The saved game could not be read.");
+            g_save_level = -1;
+            continue;
+        }
+        if (r == 1) {
             start_play();
             return true;
         }
-        if (r == 4)
+        if (r == 5)
             return false;
+        r--;
         if (r == 1) {
             const char *names[NLEVELS];
             char nb[NLEVELS][48];
@@ -3904,6 +4206,7 @@ int main(int argc, char **argv)
     settings_io(false);
     records_io(false);
     int start_level = g_level;
+    bool save_test = false, cont = false;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "auto"))
             g_auto = true;
@@ -3913,7 +4216,16 @@ int main(int argc, char **argv)
             start_level = (int)clampf((float)atoi(argv[++i]), 0, NLEVELS - 1);
         else if (!strcmp(argv[i], "res") && i + 1 < argc)
             g_res = (int)clampf((float)atoi(argv[++i]), 0, NRES - 1);
+        else if (!strcmp(argv[i], "hifps"))
+            g_quality = 1;
+        else if (!strcmp(argv[i], "dither"))
+            g_dither = true;
+        else if (!strcmp(argv[i], "savetest"))
+            save_test = true;
+        else if (!strcmp(argv[i], "continue"))
+            cont = true;
     }
+    save_peek();
     if (start_level >= g_unlocked && !g_auto)
         start_level = 0;
     srand((unsigned)papp_time_us());
@@ -3940,10 +4252,16 @@ int main(int argc, char **argv)
         g_snd = NULL;
     }
 
-    if (g_auto)
-        start_play();
-    else
-        start_attract();
+    if (cont && !load_game()) {
+        papp_log("cinderhorn: no saved game to continue\n");
+        cont = false;
+    }
+    if (!cont) {
+        if (g_auto)
+            start_play();
+        else
+            start_attract();
+    }
     papp_log("cinderhorn: running%s, %s, %d x %d\n", g_auto ? " (auto)" : "", g_lv->name, W, H);
 
     int cur = 0, frames = 0;
@@ -3960,23 +4278,22 @@ int main(int argc, char **argv)
         if (g_auto && g_state == ST_PLAY)
             in = ai_input(dt);
         bool go = in.start || in.tap;
-        if (g_state == ST_TITLE) {
-            if (go || in.pause) {
-                run = title_menu();
-                if (g_res_dirty && run) {
-                    /* a new frame size: nothing may be on its way to the display while it changes */
-                    g_res_dirty = false;
-                    papp_sem_take(g_pres_done, PAPP_WAIT_FOREVER);
-                    video_close();
-                    run = video_open_any();
-                    papp_sem_give(g_pres_done);
-                    cur = 0;
-                }
-                last = papp_time_us();
-                continue;
+        if (save_test && g_state == ST_PLAY && g_time > 10.f) {
+            bool ok = save_game();
+            papp_log("cinderhorn: savetest %s\n", ok ? "saved, exiting" : "could not save");
+            break;
+        }
+        if ((g_state == ST_TITLE && (go || in.pause)) || (in.pause && g_state == ST_PLAY)) {
+            run = g_state == ST_TITLE ? title_menu() : pause_menu();
+            if (g_res_dirty && run) {
+                /* a new frame size: nothing may be on its way to the display while it changes */
+                g_res_dirty = false;
+                papp_sem_take(g_pres_done, PAPP_WAIT_FOREVER);
+                video_close();
+                run = video_open_any();
+                papp_sem_give(g_pres_done);
+                cur = 0;
             }
-        } else if (in.pause && g_state == ST_PLAY) {
-            run = pause_menu();
             last = papp_time_us();
             continue;
         } else if (g_state == ST_DONE && g_state_t > 1.f && (go || g_auto)) {

@@ -23,14 +23,28 @@
  *   Y                     fire from the centre base
  *   B / R1                fire from the right base
  *   START / SELECT        pause
- *   Touch: tap where to fire (nearest base); the top-right corner pauses.
+ *   Touch: tap where to fire (nearest base); the bottom-right corner pauses.
  *
- * Records (high score, best wave) in /sd/data/skyguard/records.txt.
+ * The title menu has the settings (start wave, controls, crosshair speed, Mode:
+ * Standard / High FPS, Dither: Off / On) and "Continue" when a game is saved; the
+ * pause menu has Mode, Dither and "Save game".
+ *
+ * Records (high score, best wave) in /sd/data/skyguard/records.txt, the settings
+ * (wave, controls, speed, quality, dither) in settings.txt, a saved game in save.txt:
+ * wave, score, bonus count, cities and bases standing, missiles left at each base,
+ * and the missiles, smart bombs and flyers still to come this wave (those in the sky
+ * go back to the count, our missiles in flight back to their base). Continue brings
+ * the wave back with its "WAVE N" intro; the save stays until the game ends.
  * Arguments: `demo` = the computer plays (testing), `fps` = show the frame rate,
- *            `wave N` = start at wave N.
+ *            `wave N` = start at wave N, `hifps` = start in High FPS mode,
+ *            `dither` = dithering on (neither is saved), `savetest` = the computer
+ *            plays a game and saves it after about 10 s of play, then exits,
+ *            `continue` = load the saved game at start and go straight into it.
  */
 #include "papp/papp.h"
 #include "e3d.h"
+#include "e3d_sprite.h"
+#include "logo.h"   /* the title logo */
 
 #include <math.h>
 #include <stdio.h>
@@ -625,7 +639,12 @@ static float g_state_t, g_time;
 static int   g_tally_phase, g_tally_i, g_tally_abm, g_tally_city;
 static float g_tally_t;
 static bool  g_demo, g_show_fps;
+static bool  g_autoplay;                     /* `savetest`: the computer plays a real game */
+static bool  g_fast, g_dither;               /* High FPS mode and dithering, as used now ... */
+static bool  g_fast_set, g_dither_set;       /* ... and as set in the menus (saved) */
 static int   g_start_wave = 1;
+#define SAVE_PATH "/sd/data/skyguard/save.txt"
+static int   g_save_wave;                    /* wave of the saved game, 0 = none */
 static float g_cur_y = 60.f, g_cur_z = 0.f;
 static float g_shake, g_flash;
 static char  g_msg[32];
@@ -1123,6 +1142,11 @@ static void game_over(void)
         if (g_wave > g_best_wave)
             g_best_wave = g_wave;
         records_io(true);
+        /* the game is over: a saved game is spent */
+        if (g_save_wave > 0) {
+            remove(SAVE_PATH);
+            g_save_wave = 0;
+        }
     }
 }
 
@@ -1447,6 +1471,7 @@ static void apply_look(e3d_t *e)
     par->shadows = false;
     par->fog_density = 0.f;
     par->fog_keep_bg = true;
+    par->dither = g_dither;
 }
 
 /* set the camera, light and look, then start the frame (e3d_begin builds the view from the camera) */
@@ -1553,7 +1578,7 @@ static void draw_scene(e3d_t *e)
         int ci = (g_frame + i) % NC(k_fire);
         e3d_mat m = mat_at(0, x->y, x->z, 0, (float)i * 37.f, 0, r);
         draw_obj(e, m_sphere, &m, (int32_t)k_fire[ci], E3D_UNLIT | E3D_FLAT);
-        if (r > 3.f) {
+        if (r > 3.f && !g_fast) {   /* High FPS: no hot core */
             /* the core sits towards the camera so it shows in front of the ball */
             float d[3] = { g_cam_p[0], g_cam_p[1] - x->y, g_cam_p[2] - x->z };
             float k = r * 0.75f / sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
@@ -1621,6 +1646,17 @@ static void xmark(uint16_t *px, int x, int y, uint16_t col)
     }
 }
 
+/* the title logo: a sprite made by tools/make_logo.py and tools/make_sprite.py, centred where
+ * the title text of that scale would be; false if it cannot be used (then draw the text) */
+static bool title_logo(uint16_t *px, int stride, int w, int h, int y, int scale, const uint8_t *blob, size_t n)
+{
+    e3d_sprite s;
+    if (!e3d_sprite_from_blob(&s, blob, n) || s.w > w)
+        return false;
+    e3d_sprite_draw(px, stride, w, h, (w - s.w) / 2, y - (s.h - 7 * scale) / 2, &s);
+    return true;
+}
+
 static void draw_hud(uint16_t *px, float fps)
 {
     char buf[48];
@@ -1643,7 +1679,8 @@ static void draw_hud(uint16_t *px, float fps)
 
     if (g_demo) {
         shade_box(px, W / 2 - 112, 52, 224, 72);
-        text_c(px, 60, "SKYGUARD", rgb565(0xFF5030), 4);
+        if (!title_logo(px, W, W, H, 60, 4, logo, sizeof logo))
+            text_c(px, 60, "SKYGUARD", rgb565(0xFF5030), 4);
         if (blink)
             text_c(px, 98, "PRESS A OR TAP TO PLAY", white, 1);
         snprintf(buf, sizeof buf, "HIGH SCORE %d   BEST WAVE %d", g_hiscore, g_best_wave);
@@ -1752,18 +1789,27 @@ static void settings_io(bool save)
         mkdir(DATA_DIR, 0777);
         FILE *f = fopen(SET_PATH, "w");
         if (f) {
-            fprintf(f, "wave=%d\ncontrols=%d\nspeed=%d\n", g_start_wave, g_ctrl, g_speed_i);
+            fprintf(f, "wave=%d\ncontrols=%d\nspeed=%d\nquality=%d\ndither=%d\n", g_start_wave, g_ctrl, g_speed_i,
+                    g_fast_set ? 1 : 0, g_dither_set ? 1 : 0);
             fclose(f);
         }
     } else {
+        /* key=value lines, any order; older files lack quality and dither */
         FILE *f = fopen(SET_PATH, "r");
         if (f) {
+            char line[64];
             int v;
-            if (fscanf(f, "wave=%d ", &v) == 1 && v >= 1 && v <= 99) g_start_wave = v;
-            if (fscanf(f, "controls=%d ", &v) == 1 && v >= 0 && v < NCTRL) g_ctrl = v;
-            if (fscanf(f, "speed=%d ", &v) == 1 && v >= 0 && v < 3) g_speed_i = v;
+            while (fgets(line, sizeof line, f)) {
+                if (sscanf(line, "wave=%d", &v) == 1 && v >= 1 && v <= 99) g_start_wave = v;
+                else if (sscanf(line, "controls=%d", &v) == 1 && v >= 0 && v < NCTRL) g_ctrl = v;
+                else if (sscanf(line, "speed=%d", &v) == 1 && v >= 0 && v < 3) g_speed_i = v;
+                else if (sscanf(line, "quality=%d", &v) == 1) g_fast_set = v != 0;
+                else if (sscanf(line, "dither=%d", &v) == 1) g_dither_set = v != 0;
+            }
             fclose(f);
         }
+        g_fast = g_fast_set;
+        g_dither = g_dither_set;
     }
 }
 
@@ -1919,51 +1965,237 @@ static int menu(const char *title, const char *const *items, int n)
     return r;
 }
 
-/* returns false to exit */
+/* ── Mode and dither ───────────────────────────────────────────────────── */
+static e3d_t *g_e;
+
+static void apply_quality(void)
+{
+    e3d_set_quality(g_e, g_fast ? E3D_QUALITY_FAST : E3D_QUALITY_STANDARD);
+}
+
+/* a change in a menu: used at once (dither by apply_look, every frame) and saved */
+static void toggle_fast(void)
+{
+    g_fast = g_fast_set = !g_fast;
+    apply_quality();
+    settings_io(true);
+}
+
+static void toggle_dither(void)
+{
+    g_dither = g_dither_set = !g_dither;
+    settings_io(true);
+}
+
+/* ── The saved game ────────────────────────────────────────────────────────
+ * "SKYGUARD 1" (the format), then key=value lines. It keeps the wave as it stands but
+ * with the sky cleared: warheads and flyers in the air go back to the wave's count,
+ * our missiles in flight back to their base; fireballs are lost. */
+
+typedef struct {
+    int wave, score, next_bonus, bonus, kills, cities, bases, ammo[NBASE], budget, smart, flyers;
+} save_t;
+
+static bool save_read(save_t *s)
+{
+    FILE *f = fopen(SAVE_PATH, "r");
+    if (!f)
+        return false;
+    bool ok = fscanf(f, "SKYGUARD 1 wave=%d score=%d next_bonus=%d bonus=%d kills=%d cities=%d bases=%d ammo=%d %d %d "
+                        "budget=%d smart=%d flyers=%d",
+                     &s->wave, &s->score, &s->next_bonus, &s->bonus, &s->kills, &s->cities, &s->bases, &s->ammo[0],
+                     &s->ammo[1], &s->ammo[2], &s->budget, &s->smart, &s->flyers) == 13;
+    fclose(f);
+    ok = ok && s->wave >= 1 && s->wave <= 999 && s->score >= 0 && s->next_bonus > s->score && s->bonus >= 0 &&
+         s->kills >= 0 && s->cities > 0 && s->cities < (1 << NCITY) && s->bases >= 0 && s->bases < (1 << NBASE) &&
+         s->budget >= 0 && s->budget <= 99 && s->smart >= 0 && s->smart <= 9 && s->flyers >= 0 && s->flyers <= 9;
+    for (int b = 0; ok && b < NBASE; b++)
+        ok = s->ammo[b] >= 0 && s->ammo[b] <= 10;
+    return ok;
+}
+
+static void save_peek(void)
+{
+    save_t s;
+    g_save_wave = save_read(&s) ? s.wave : 0;
+}
+
+static bool save_game(void)
+{
+    if (g_demo || (g_state != ST_INTRO && g_state != ST_PLAY))
+        return false;
+    save_t s = { .wave = g_wave, .score = g_score, .next_bonus = g_next_bonus, .bonus = g_bonus_cities,
+                 .kills = g_kills, .budget = g_budget, .smart = g_smart_left, .flyers = g_fly_left };
+    for (int i = 0; i < NCITY; i++)
+        s.cities |= g_city[i] << i;
+    for (int b = 0; b < NBASE; b++) {
+        s.bases |= g_base_ok[b] << b;
+        s.ammo[b] = g_ammo[b];
+    }
+    for (int i = 0; i < MAX_EN; i++)
+        if (g_en[i].on) {
+            if (g_en[i].type == E_SMART)
+                s.smart++;
+            s.budget++;
+        }
+    for (int i = 0; i < MAX_FLY; i++)
+        s.flyers += g_fly[i].on;
+    for (int i = 0; i < MAX_ABM; i++)
+        if (g_abm[i].on && g_base_ok[g_abm[i].base])
+            s.ammo[g_abm[i].base]++;
+    for (int b = 0; b < NBASE; b++)
+        if (s.ammo[b] > 10)
+            s.ammo[b] = 10;
+    if (s.smart > 9) s.smart = 9;
+    if (s.flyers > 9) s.flyers = 9;
+    if (s.budget > 99) s.budget = 99;
+    mkdir("/sd/data", 0777);
+    mkdir(DATA_DIR, 0777);
+    FILE *f = fopen(SAVE_PATH, "w");
+    if (!f) {
+        papp_log("skyguard: cannot write %s\n", SAVE_PATH);
+        return false;
+    }
+    fprintf(f, "SKYGUARD 1\nwave=%d\nscore=%d\nnext_bonus=%d\nbonus=%d\nkills=%d\ncities=%d\nbases=%d\nammo=%d %d %d\n"
+               "budget=%d\nsmart=%d\nflyers=%d\n",
+            s.wave, s.score, s.next_bonus, s.bonus, s.kills, s.cities, s.bases, s.ammo[0], s.ammo[1], s.ammo[2],
+            s.budget, s.smart, s.flyers);
+    bool ok = fclose(f) == 0;
+    if (ok)
+        g_save_wave = g_wave;
+    papp_log("skyguard: %s wave %d, score %d, cities %d\n", ok ? "saved" : "could not save", g_wave, g_score,
+             cities_alive());
+    return ok;
+}
+
+/* the saved wave again, from its "WAVE N" intro */
+static bool load_game(void)
+{
+    save_t s;
+    if (!save_read(&s)) {
+        papp_log("skyguard: no saved game, or it is damaged\n");
+        g_save_wave = 0;
+        return false;
+    }
+    new_game(s.wave, false);
+    g_score = s.score;
+    g_next_bonus = s.next_bonus;
+    g_bonus_cities = s.bonus;
+    g_kills = s.kills;
+    for (int i = 0; i < NCITY; i++)
+        g_city[i] = (s.cities >> i) & 1;
+    for (int b = 0; b < NBASE; b++) {
+        g_base_ok[b] = (s.bases >> b) & 1;
+        g_ammo[b] = g_base_ok[b] ? s.ammo[b] : 0;
+    }
+    g_budget = s.budget;
+    g_smart_left = s.smart < s.budget ? s.smart : s.budget;
+    g_fly_left = s.flyers;
+    pick_targets();          /* the cities that stand */
+    papp_log("skyguard: continued at wave %d, score %d, cities %d\n", g_wave, g_score, cities_alive());
+    return true;
+}
+
+/* returns false to exit; Mode and Dither switch and stay in the menu */
 static bool pause_menu(void)
 {
-    const char *const items[] = { "Resume", "Restart game", "Quit to title", "Exit game" };
-    int r = menu("Paused", items, 4);
-    if (r == 1)
-        start_game();
-    else if (r == 2) {
-        if (g_score > g_hiscore) {
-            g_hiscore = g_score;
-            records_io(true);
+    for (;;) {
+        char md[32], dt[32];
+        snprintf(md, sizeof md, "Mode: %s", g_fast ? "High FPS" : "Standard");
+        snprintf(dt, sizeof dt, "Dither: %s", g_dither ? "On" : "Off");
+        const char *const items[] = { "Resume", md, dt, "Save game", "Restart game", "Quit to title", "Exit game" };
+        int r = menu("Paused", items, 7);
+        if (r == 1) {
+            toggle_fast();
+            continue;
         }
-        start_demo();
+        if (r == 2) {
+            toggle_dither();
+            continue;
+        }
+        if (r == 3) {
+            bool ok = save_game();
+            note(ok ? "GAME SAVED" : (g_state == ST_TALLY ? "SAVE WHEN THE WAVE STARTS" : "COULD NOT SAVE"), 2.f);
+        } else if (r == 4)
+            start_game();
+        else if (r == 5) {
+            if (g_score > g_hiscore) {
+                g_hiscore = g_score;
+                records_io(true);
+            }
+            start_demo();
+        }
+        return r != 6 && !papp_exit_requested();
     }
-    return r != 3 && !papp_exit_requested();
 }
 
 /* the title menu; returns false to exit */
 static bool title_menu(void)
 {
+    enum { T_CONT, T_START, T_WAVE, T_CTRL, T_SPEED, T_MODE, T_DITHER, T_EXIT };
     for (;;) {
-        char wv[32], ctl[40], spd[32];
+        char cn[32], wv[32], ctl[40], spd[32], md[32], dt[32];
+        snprintf(cn, sizeof cn, "Continue (wave %d)", g_save_wave);
         snprintf(wv, sizeof wv, "Start wave: %d", g_start_wave);
         snprintf(ctl, sizeof ctl, "Controls: %s", ctrl_name[g_ctrl]);
         snprintf(spd, sizeof spd, "Crosshair: %s", speed_name[g_speed_i]);
-        const char *items[5] = { "Start game", wv, ctl, spd, "Exit game" };
-        int r = menu("Skyguard", items, 5);
-        if (r < 0)
+        snprintf(md, sizeof md, "Mode: %s", g_fast ? "High FPS" : "Standard");
+        snprintf(dt, sizeof dt, "Dither: %s", g_dither ? "On" : "Off");
+        const char *items[8];
+        int id[8], n = 0;
+        if (g_save_wave > 0) {
+            id[n] = T_CONT;
+            items[n++] = cn;
+        }
+        id[n] = T_START;
+        items[n++] = "Start game";
+        id[n] = T_WAVE;
+        items[n++] = wv;
+        id[n] = T_CTRL;
+        items[n++] = ctl;
+        id[n] = T_SPEED;
+        items[n++] = spd;
+        id[n] = T_MODE;
+        items[n++] = md;
+        id[n] = T_DITHER;
+        items[n++] = dt;
+        id[n] = T_EXIT;
+        items[n++] = "Exit game";
+        int r = menu("Skyguard", items, n);
+        if (r < 0 || r >= n)
             return !papp_exit_requested();
-        if (r == 0) {
+        switch (id[r]) {
+        case T_CONT:
+            if (load_game())
+                return true;
+            note("THE SAVE IS DAMAGED", 2.f);
+            break;
+        case T_START:
             settings_io(true);
             start_game();
             return true;
-        }
-        if (r == 4)
+        case T_EXIT:
             return false;
-        if (r == 1) {
+        case T_WAVE: {
             static const char *const wn[] = { "Wave 1", "Wave 3", "Wave 5", "Wave 7", "Wave 9", "Wave 11" };
             int c = menu("Start wave", wn, 6);
             if (c >= 0)
                 g_start_wave = 1 + c * 2;
-        } else if (r == 2)
+            break;
+        }
+        case T_CTRL:
             g_ctrl = (g_ctrl + 1) % NCTRL;
-        else if (r == 3)
+            break;
+        case T_SPEED:
             g_speed_i = (g_speed_i + 1) % 3;
+            break;
+        case T_MODE:
+            toggle_fast();
+            break;
+        case T_DITHER:
+            toggle_dither();
+            break;
+        }
         settings_io(true);
     }
 }
@@ -1971,12 +2203,20 @@ static bool title_menu(void)
 int main(int argc, char **argv)
 {
     settings_io(false);
-    bool demo_only = false;
+    bool demo_only = false, savetest = false, cont = false;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "demo"))
             demo_only = true;
         else if (!strcmp(argv[i], "fps"))
             g_show_fps = true;
+        else if (!strcmp(argv[i], "hifps"))
+            g_fast = true;           /* for this run: the setting is kept as it was */
+        else if (!strcmp(argv[i], "dither"))
+            g_dither = true;
+        else if (!strcmp(argv[i], "savetest"))
+            savetest = g_autoplay = true;
+        else if (!strcmp(argv[i], "continue"))
+            cont = true;
         else if (!strcmp(argv[i], "wave") && i + 1 < argc)
             g_start_wave = (int)clampf((float)atoi(argv[++i]), 1, 99);
     }
@@ -2002,7 +2242,10 @@ int main(int argc, char **argv)
         return 1;
     }
     e3d_set_background_rows(e, bg_row, NULL);
+    g_e = e;
+    apply_quality();
     records_io(false);
+    save_peek();
 
     g_snd_lock = papp_mutex_create(false);
     papp_audio_cfg_t acfg = { .rate = SR, .channels = 1, .format = PAPP_AUDIO_S16, .latency_ms = 60 };
@@ -2015,7 +2258,12 @@ int main(int argc, char **argv)
     }
 
     start_demo();
+    if (cont && !load_game())
+        start_demo();
+    else if (savetest && !cont)
+        start_game();
     papp_log("skyguard: running\n");
+    float play_s = 0;   /* seconds of play, for `savetest` */
 
     int cur = 0, frames = 0;
     int64_t last = papp_time_us(), stat_t = last, log_t = last;
@@ -2044,11 +2292,15 @@ int main(int argc, char **argv)
             continue;
         } else if (g_state == ST_OVER && g_state_t > 30.f)
             start_demo();
-        if (g_demo) {
+        if (g_demo || g_autoplay) {
             input_t ai = ai_input(dt);
             update(&ai, dt);
         } else
             update(&in, dt);
+        if (savetest && !g_demo && g_state == ST_PLAY && (play_s += dt) >= 10.f) {
+            papp_log("skyguard: savetest %s\n", save_game() ? "saved" : "could not save");
+            break;
+        }
 
         uint16_t *px = fb[cur];
         scene_begin(e, px);

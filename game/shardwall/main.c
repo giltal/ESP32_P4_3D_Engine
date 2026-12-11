@@ -13,12 +13,18 @@
  * Save: the pause menu's "Save game" keeps the level, score, lives and what is
  * left of the wall in /sd/data/shardwall/save.txt; the title screen then offers
  * "Continue", and the pause menu "Load game". One save slot; it stays after a game over.
+ * Settings: the pause menu's MODE (standard / high fps) and DITHER rows, kept in
+ * /sd/data/shardwall/settings.txt (quality=0/1, dither=0/1). High FPS also halves the
+ * shards and takes their shadows away.
  *
  * Arguments: `auto` = the computer plays (attract mode, for testing),
- *            `level N` = start at level N (1..).
+ *            `level N` = start at level N (1..), `hifps` = start in High FPS mode,
+ *            `dither` = dithering on.
  */
 #include "papp/papp.h"
 #include "e3d.h"
+#include "e3d_sprite.h"
+#include "logo.h"   /* the title logo */
 #include "../common/gmenu.h"
 
 #include <errno.h>
@@ -289,6 +295,9 @@ static cap_t   g_cap[MAX_CAPS];
 static int     g_state, g_level, g_lives, g_score, g_hiscore, g_bricks_left;
 static float   g_state_t, g_speed, g_pz, g_phw = PADDLE_HZ, g_wide_t, g_shake, g_t, g_flash;
 static bool    g_auto, g_icon;
+static int     g_quality;                /* 0 = standard, 1 = high fps (E3D_QUALITY_FAST) */
+static bool    g_dither;                 /* ordered dithering of smooth shading */
+static e3d_t  *g_e;
 static int     g_in = IN_NONE;
 
 static float frand(void) { return (float)rand() / (float)RAND_MAX; }
@@ -360,6 +369,8 @@ static void launch(void)
 
 static void spawn_shards(float x, float y, float z, uint32_t rgb, int n)
 {
+    if (g_quality)
+        n = (n + 1) / 2;                 /* high fps: half the shards */
     for (int k = 0, i = 0; k < MAX_SHARDS && i < n; k++) {
         shard_t *s = &g_shard[k];
         if (s->life > 0)
@@ -399,6 +410,37 @@ static void hiscore_io(bool save)
             fclose(f);
         }
     }
+}
+
+/* the settings: MODE (quality) and DITHER */
+static void settings_io(bool save)
+{
+    const char *path = "/sd/data/shardwall/settings.txt";
+    if (save) {
+        mkdir("/sd/data", 0777);
+        mkdir("/sd/data/shardwall", 0777);
+        FILE *f = fopen(path, "w");
+        if (f) {
+            fprintf(f, "quality=%d\ndither=%d\n", g_quality, g_dither ? 1 : 0);
+            fclose(f);
+        }
+    } else {
+        FILE *f = fopen(path, "r");
+        if (f) {
+            int v;
+            if (fscanf(f, "quality=%d ", &v) == 1)
+                g_quality = v ? 1 : 0;
+            if (fscanf(f, "dither=%d", &v) == 1)
+                g_dither = v != 0;
+            fclose(f);
+        }
+    }
+}
+
+static void apply_quality(e3d_t *e)
+{
+    e3d_set_quality(e, g_quality ? E3D_QUALITY_FAST : E3D_QUALITY_STANDARD);
+    e3d_params_get(e)->dither = g_dither;
 }
 
 /* ── Saved game: level, score, lives, ball speed and what is left of the wall ── */
@@ -1015,7 +1057,7 @@ static void draw_scene(e3d_t *e)
         e3d_mul(&m, &rot);
         e3d_scale(&rot, sc, sc, sc);
         e3d_mul(&m, &rot);
-        draw_obj(e, m_shard, &m, (int32_t)sd->rgb, E3D_FLAT | E3D_DOUBLE_SIDED);
+        draw_obj(e, m_shard, &m, (int32_t)sd->rgb, E3D_FLAT | E3D_DOUBLE_SIDED | (g_quality ? E3D_NO_SHADOW : 0));
     }
 }
 
@@ -1024,6 +1066,17 @@ static void text_c(uint16_t *px, int y, const char *s, uint16_t col, int scale)
     int w = (int)strlen(s) * 6 * scale - scale;
     e3d_text(px, W, W, H, (W - w) / 2 + 1, y + 1, s, 0x0000, scale);
     e3d_text(px, W, W, H, (W - w) / 2, y, s, col, scale);
+}
+
+/* the title logo: a sprite made by tools/make_logo.py and tools/make_sprite.py, centred where
+ * the title text of that scale would be; false if it cannot be used (then draw the text) */
+static bool title_logo(uint16_t *px, int stride, int w, int h, int y, int scale, const uint8_t *blob, size_t n)
+{
+    e3d_sprite s;
+    if (!e3d_sprite_from_blob(&s, blob, n) || s.w > w)
+        return false;
+    e3d_sprite_draw(px, stride, w, h, (w - s.w) / 2, y - (s.h - 7 * scale) / 2, &s);
+    return true;
 }
 
 static void draw_hud(uint16_t *px)
@@ -1041,7 +1094,8 @@ static void draw_hud(uint16_t *px)
 
     switch (g_state) {
     case ST_TITLE:
-        text_c(px, 70, "SHARDWALL", 0xFFFF, 4);
+        if (!title_logo(px, W, W, H, 70, 4, logo, sizeof logo))
+            text_c(px, 70, "SHARDWALL", 0xFFFF, 4);
         text_c(px, 112, "BREAK THE TOWERS", 0xFE60, 1);
         if (((int)(g_t * 2.f)) & 1)
             text_c(px, 150, "PRESS A OR TAP TO PLAY", 0xFFFF, 1);
@@ -1138,21 +1192,33 @@ static void note(const char *msg)
 /* returns false to exit */
 static bool pause_menu(void)
 {
-    enum { A_RESUME, A_SAVE, A_LOAD, A_SAVE_EXIT, A_RESTART, A_EXIT };
+    enum { A_RESUME, A_MODE, A_DITHER, A_SAVE, A_LOAD, A_SAVE_EXIT, A_RESTART, A_EXIT };
+    static const char *const onoff[] = { "OFF", "ON" };
+    static const char *const modes[] = { "STANDARD", "HIGH FPS" };
+    int q = g_quality, di = g_dither;
     char load[32];
-    const char *items[6];
-    int act[6], n = 0;
-    items[n] = "Resume";         act[n++] = A_RESUME;
-    items[n] = "Save game";      act[n++] = A_SAVE;
+    gm_row_t rows[8];
+    int act[8], n = 0;
+    rows[n] = (gm_row_t)GM_ACT("RESUME");                 act[n++] = A_RESUME;
+    rows[n] = (gm_row_t)GM_OPT("MODE", modes, 2, &q);     act[n++] = A_MODE;
+    rows[n] = (gm_row_t)GM_OPT("DITHER", onoff, 2, &di);  act[n++] = A_DITHER;
+    rows[n] = (gm_row_t)GM_ACT("SAVE GAME");              act[n++] = A_SAVE;
     if (g_save_level >= 0) {     /* only when there is a saved game */
-        snprintf(load, sizeof(load), "Load game (level %d)", g_save_level + 1);
-        items[n] = load;         act[n++] = A_LOAD;
+        snprintf(load, sizeof(load), "LOAD GAME (LEVEL %d)", g_save_level + 1);
+        rows[n] = (gm_row_t)GM_ACT(load);                 act[n++] = A_LOAD;
     }
-    items[n] = "Save and exit";  act[n++] = A_SAVE_EXIT;
-    items[n] = "Restart";        act[n++] = A_RESTART;
-    items[n] = "Exit";           act[n++] = A_EXIT;
-    int r = menu("Shardwall", items, n);
+    rows[n] = (gm_row_t)GM_ACT("SAVE AND EXIT");          act[n++] = A_SAVE_EXIT;
+    rows[n] = (gm_row_t)GM_ACT("RESTART");                act[n++] = A_RESTART;
+    rows[n] = (gm_row_t)GM_ACT("EXIT");                   act[n++] = A_EXIT;
+    int r = menu_rows("SHARDWALL", rows, n);
     int a = r >= 0 && r < n ? act[r] : A_RESUME;
+    if (q != g_quality || di != g_dither) {
+        g_quality = q;
+        g_dither = di;
+        if (g_e)
+            apply_quality(g_e);
+        settings_io(true);
+    }
     if (a == A_SAVE || a == A_SAVE_EXIT) {
         bool ok = save_game();
         note(ok ? "GAME SAVED" : g_state == ST_OVER || g_lives <= 0 ? "NOTHING TO SAVE" : "COULD NOT SAVE");
@@ -1189,6 +1255,7 @@ static void start_menu(int start_level)
 int main(int argc, char **argv)
 {
     int start_level = 0;
+    settings_io(false);
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "auto"))
             g_auto = true;
@@ -1196,6 +1263,10 @@ int main(int argc, char **argv)
             g_icon = true;   /* a still close-up for the launcher icon */
         else if (!strcmp(argv[i], "level") && i + 1 < argc)
             start_level = atoi(argv[++i]) - 1;
+        else if (!strcmp(argv[i], "hifps"))
+            g_quality = 1;
+        else if (!strcmp(argv[i], "dither"))
+            g_dither = true;
     }
     if (start_level < 0)
         start_level = 0;
@@ -1236,6 +1307,8 @@ int main(int argc, char **argv)
     par->ambient = 0.46f;
     par->specular = 0.7f;
     par->shininess = 20.f;
+    g_e = e;
+    apply_quality(e);
 
     /* sound */
     g_snd_lock = papp_mutex_create(false);

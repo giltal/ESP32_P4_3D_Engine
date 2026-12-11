@@ -18,7 +18,8 @@
  * the left bar picks the next bonus, the top-right corner pauses.
  *
  * Records: /sd/data/spacekarting/records.txt (best lap and best 3-lap race per track),
- * settings in settings.txt there.
+ * settings in settings.txt there (the pause menu's MODE = standard / high fps is quality=0/1,
+ * DITHER is dither=0/1). High FPS also draws 330 m ahead instead of 440 m (the LOD switch follows).
  *
  * Modules: see sk.h. The race is a fixed 120 Hz step (sim.c); ESP-NOW multiplayer: net.h.
  *
@@ -26,12 +27,16 @@
  *            `secs N` = exit after N s, `track N`, `laps N`, `rivals N` (0..3), `level N` (0..2),
  *            `driver N`, `race` = straight into a race, `icon` = a still for the icon,
  *            `nosound`, `keys` = log the buttons pressed, `log` = log the race's events,
+ *            `hifps` = start in High FPS mode, `dither` = dithering on,
  *            `host N` = open a multiplayer lobby, start when N players are in, `join` = join the
  *            first lobby heard (with `auto` the computer flies every player: a test without hands).
  *
  * Multiplayer (net.h): MULTIPLAYER in the title's menu (HOST RACE / JOIN RACE), on boards with ESP-NOW.
  */
 #include "sk.h"
+#include "e3d_sprite.h"
+#include "logo_space.h"     /* the title logo */
+#include "logo_karting.h"
 #include "net.h"
 #include "../common/gmenu.h"
 
@@ -49,6 +54,8 @@ PAPP_MANIFEST(.id = "giltal.spacekarting", .name = "Space Karting", .version = P
 
 static int  g_track, g_driver, g_rivals = 3, g_laps = 3, g_level = 1;
 static bool g_invert, g_show_fps;
+static int  g_quality;                      /* 0 = standard, 1 = high fps (E3D_QUALITY_FAST) */
+static bool g_dither;                       /* ordered dithering of smooth shading */
 static bool g_auto, g_icon, g_keys, g_race_now, g_evlog;
 static float g_best_lap[8], g_best_race[8];   /* per track, 0 = none */
 
@@ -59,8 +66,9 @@ static void settings_io(bool save)
         mkdir(DATA_DIR, 0777);
         FILE *f = fopen(SET_PATH, "w");
         if (f) {
-            fprintf(f, "track=%d\ndriver=%d\nrivals=%d\nlaps=%d\nlevel=%d\ninvert=%d\nsound=%d\nfps=%d\n", g_track, g_driver,
-                    g_rivals, g_laps, g_level, g_invert ? 1 : 0, g_sound_on ? 1 : 0, g_show_fps ? 1 : 0);
+            fprintf(f, "track=%d\ndriver=%d\nrivals=%d\nlaps=%d\nlevel=%d\ninvert=%d\nsound=%d\nfps=%d\nquality=%d\ndither=%d\n",
+                    g_track, g_driver, g_rivals, g_laps, g_level, g_invert ? 1 : 0, g_sound_on ? 1 : 0, g_show_fps ? 1 : 0,
+                    g_quality, g_dither ? 1 : 0);
             fclose(f);
         }
         return;
@@ -90,6 +98,10 @@ static void settings_io(bool save)
             g_sound_on = v != 0;
         else if (!strcmp(key, "fps"))
             g_show_fps = v != 0;
+        else if (!strcmp(key, "quality"))
+            g_quality = v ? 1 : 0;
+        else if (!strcmp(key, "dither"))
+            g_dither = v != 0;
     }
     fclose(f);
 }
@@ -528,6 +540,17 @@ static void check_records(void)
         records_io(true);
 }
 
+/* the title logo: a sprite made by tools/make_logo.py and tools/make_sprite.py, centred where
+ * the title text of that scale would be; false if it cannot be used (then draw the text) */
+static bool title_logo(uint16_t *px, int stride, int w, int h, int y, int scale, const uint8_t *blob, size_t n)
+{
+    e3d_sprite s;
+    if (!e3d_sprite_from_blob(&s, blob, n) || s.w > w)
+        return false;
+    e3d_sprite_draw(px, stride, w, h, (w - s.w) / 2, y - (s.h - 7 * scale) / 2, &s);
+    return true;
+}
+
 /* ── Drawing over the 3D view ────────────────────────────────────────────── */
 static void draw_title(uint16_t *px)
 {
@@ -535,8 +558,10 @@ static void draw_title(uint16_t *px)
     fill(px, 0, 0, VX - 1, H, 0x1083);
     fill(px, VR + 1, 0, W - VR - 1, H, 0x1083);
     shade_box(px, VX, 30, VR, 200, 4);
-    text_c(px, 38, "SPACE", 0x07FF, 5);
-    text_c(px, 74, "KARTING", 0xFE60, 5);
+    if (!title_logo(px, W, W, H, 38, 5, logo_space, sizeof logo_space))
+        text_c(px, 38, "SPACE", 0x07FF, 5);
+    if (!title_logo(px, W, W, H, 74, 5, logo_karting, sizeof logo_karting))
+        text_c(px, 74, "KARTING", 0xFE60, 5);
     text_c(px, 112, "FLYING KART RACES THROUGH THE CANYON", 0xFFFF, 1);
     text_c(px, 126, "STICK STEERS AND CLIMBS   A GAS   X BRAKE", 0xC618, 1);
     text_c(px, 136, "B/X/Y BONUS  L2 BRAKE  L2+B BACK  L1 R1 PICK", 0xC618, 1);
@@ -698,6 +723,15 @@ static bool switch_track(int t)
 
 static const char *const k_onoff[] = { "OFF", "ON" };
 static const char *const k_pitch[] = { "NORMAL", "INVERTED" };
+static const char *const k_modes[] = { "STANDARD", "HIGH FPS" };
+
+/* MODE and DITHER; high fps also shortens the view (the LOD switch follows it) */
+static void apply_quality(e3d_t *e)
+{
+    e3d_set_quality(e, g_quality ? E3D_QUALITY_FAST : E3D_QUALITY_STANDARD);
+    e3d_params_get(e)->dither = g_dither;
+    g_view_d = g_quality ? 330.f : 440.f;
+}
 
 /* the title's menu: returns 1 = race, 0 = back, -1 = exit the game */
 static int setup_menu(void)
@@ -751,16 +785,22 @@ static int setup_menu(void)
 /* returns false to exit */
 static bool pause_menu(void)
 {
-    enum { M_RESUME, M_RESTART, M_SOUND, M_FPS, M_PITCH, M_QUIT, M_EXIT };
-    int snd = g_sound_on, fps = g_show_fps, inv = g_invert;
+    enum { M_RESUME, M_RESTART, M_SOUND, M_FPS, M_PITCH, M_MODE, M_DITHER, M_QUIT, M_EXIT };
+    int snd = g_sound_on, fps = g_show_fps, inv = g_invert, q = g_quality, di = g_dither;
     gm_row_t rows[] = { GM_ACT("RESUME"), GM_ACT("RESTART RACE"), GM_OPT("SOUND", k_onoff, 2, &snd),
-                        GM_OPT("SHOW FPS", k_onoff, 2, &fps), GM_OPT("PITCH", k_pitch, 2, &inv), GM_ACT("QUIT RACE"),
+                        GM_OPT("SHOW FPS", k_onoff, 2, &fps), GM_OPT("PITCH", k_pitch, 2, &inv),
+                        GM_OPT("MODE", k_modes, 2, &q), GM_OPT("DITHER", k_onoff, 2, &di), GM_ACT("QUIT RACE"),
                         GM_ACT("EXIT") };
-    int r = menu_rows("PAUSED", rows, 7);
-    if (snd != g_sound_on || fps != g_show_fps || inv != g_invert) {
+    int r = menu_rows("PAUSED", rows, 9);
+    if (snd != g_sound_on || fps != g_show_fps || inv != g_invert || q != g_quality || di != g_dither) {
         g_sound_on = snd;
         g_show_fps = fps;
         g_invert = inv;
+        if (q != g_quality || di != g_dither) {
+            g_quality = q;
+            g_dither = di;
+            apply_quality(g_e);
+        }
         settings_io(true);
     }
     if (g_mp) {
@@ -826,6 +866,10 @@ int main(int argc, char **argv)
             g_host_need = (int)clampf((float)atoi(argv[++i]), 1, 4);
         else if (!strcmp(a, "join"))
             g_join_auto = true;
+        else if (!strcmp(a, "hifps"))
+            g_quality = 1;
+        else if (!strcmp(a, "dither"))
+            g_dither = true;
     }
     srand((unsigned)papp_time_us());
     g_hud.show_fps = g_show_fps;
@@ -845,6 +889,7 @@ int main(int argc, char **argv)
     bool ok = pres && e;
     if (ok) {
         render_setup(e);
+        apply_quality(e);
         ok = b_init() && kart_make_meshes() && items_make_meshes();
         b_free();
         ok = ok && switch_track(g_track);

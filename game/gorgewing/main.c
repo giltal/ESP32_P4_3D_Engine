@@ -20,15 +20,19 @@
  * right bar: the throttle slider, GUN, MSL; the top-right corner pauses.
  *
  * Records: /sd/data/gorgewing/records.txt (high score, longest flight),
- * settings in settings.txt there.
+ * settings in settings.txt there (pitch, sound, fps, haze, and MODE = standard / high fps
+ * as quality=0/1, DITHER as dither=0/1). High FPS also switches the canyon's LOD at 48 m
+ * instead of 96 m and draws 300 m ahead instead of 440 m.
  *
  * Arguments: `auto` = the computer flies (no records), `god` = no damage and no
  * fuel use, `fps` = show the frame rate, `secs N` = exit after N s, `icon` = a
  * still close-up for the icon, `haze` = the fog on, `nosound` = no audio thread,
- * `keys` = log the buttons pressed.
+ * `keys` = log the buttons pressed, `hifps` = start in High FPS mode, `dither` = dithering on.
  */
 #include "papp/papp.h"
 #include "e3d.h"
+#include "e3d_sprite.h"
+#include "logo.h"   /* the title logo */
 #include "../common/gmenu.h"
 
 #include <math.h>
@@ -1005,6 +1009,8 @@ static int   g_score, g_hi, g_best_dist, g_sector, g_runs;
 static float g_dist, g_dist_pts;
 static bool  g_new_hi, g_over_fuel, g_flameout;
 static bool  g_auto, g_god, g_icon, g_show_fps, g_invert, g_haze, g_keys;
+static int   g_quality;                   /* 0 = standard, 1 = high fps (E3D_QUALITY_FAST) */
+static bool  g_dither;                    /* ordered dithering of smooth shading */
 static float g_msg_t, g_hurt_t, g_shake, g_alarm_t;
 static char  g_msg[40];
 static uint32_t g_msg_col;
@@ -1030,8 +1036,8 @@ static void settings_io(bool save)
         mkdir(DATA_DIR, 0777);
         FILE *f = fopen(SET_PATH, "w");
         if (f) {
-            fprintf(f, "invert=%d\nsound=%d\nfps=%d\nhaze=%d\n", g_invert ? 1 : 0, g_sound_on ? 1 : 0,
-                    g_show_fps ? 1 : 0, g_haze ? 1 : 0);
+            fprintf(f, "invert=%d\nsound=%d\nfps=%d\nhaze=%d\nquality=%d\ndither=%d\n", g_invert ? 1 : 0,
+                    g_sound_on ? 1 : 0, g_show_fps ? 1 : 0, g_haze ? 1 : 0, g_quality, g_dither ? 1 : 0);
             fclose(f);
         }
     } else {
@@ -1044,8 +1050,12 @@ static void settings_io(bool save)
                 g_sound_on = v != 0;
             if (fscanf(f, "fps=%d ", &v) == 1)
                 g_show_fps = v != 0;
-            if (fscanf(f, "haze=%d", &v) == 1)
+            if (fscanf(f, "haze=%d ", &v) == 1)
                 g_haze = v != 0;
+            if (fscanf(f, "quality=%d ", &v) == 1)     /* older files end before these */
+                g_quality = v ? 1 : 0;
+            if (fscanf(f, "dither=%d", &v) == 1)
+                g_dither = v != 0;
             fclose(f);
         }
     }
@@ -2383,8 +2393,8 @@ static void update(input_t *in, float dt)
 #define FOCAL     235.f
 #define CAM_BACK  16.f
 #define CAM_PITCH (-7.f)
-#define VIEW_D    440.f
-#define NEAR_D    96.f
+#define VIEW_D    (g_quality ? 300.f : 440.f)   /* high fps: shorter view, nearer LOD switch */
+#define NEAR_D    (g_quality ? 48.f : 96.f)
 #define FOG_RGB   0xE2C4A6
 #define FOG_DENS  0.0042f
 
@@ -2815,6 +2825,17 @@ static void draw_side(uint16_t *px, const input_t *in)
     }
 }
 
+/* the title logo: a sprite made by tools/make_logo.py and tools/make_sprite.py, centred where
+ * the title text of that scale would be; false if it cannot be used (then draw the text) */
+static bool title_logo(uint16_t *px, int stride, int w, int h, int y, int scale, const uint8_t *blob, size_t n)
+{
+    e3d_sprite s;
+    if (!e3d_sprite_from_blob(&s, blob, n) || s.w > w)
+        return false;
+    e3d_sprite_draw(px, stride, w, h, (w - s.w) / 2, y - (s.h - 7 * scale) / 2, &s);
+    return true;
+}
+
 static void draw_hud(uint16_t *px, const input_t *in, float fps)
 {
     const jet_t *j = &g_jet;
@@ -2822,7 +2843,8 @@ static void draw_hud(uint16_t *px, const input_t *in, float fps)
     draw_side(px, in);
     if (g_state == ST_TITLE) {
         shade_box(px, VX, 34, VR, 196, 4);
-        text_c(px, 42, "GORGEWING", 0xFFFF, 5);
+        if (!title_logo(px, W, W, H, 42, 5, logo, sizeof logo))
+            text_c(px, 42, "GORGEWING", 0xFFFF, 5);
         text_c(px, 82, "A JET FIGHTER RUN DOWN THE CANYON", 0xFE60, 1);
         text_c(px, 100, "D-PAD OR STICK STEERS   UP CLIMBS", 0xC618, 1);
         text_c(px, 110, "X MORE THROTTLE   Y LESS THROTTLE", 0xC618, 1);
@@ -2997,18 +3019,27 @@ __attribute__((unused)) static int menu(const char *title, const char *const *it
 /* returns false to exit */
 static bool pause_menu(void)
 {
-    enum { M_RESUME, M_RESTART, M_PITCH, M_SOUND, M_HAZE, M_FPS, M_EXIT };
+    enum { M_RESUME, M_RESTART, M_PITCH, M_SOUND, M_HAZE, M_MODE, M_DITHER, M_FPS, M_EXIT };
     static const char *const onoff[] = { "OFF", "ON" }, *const pitch[] = { "NORMAL", "INVERTED" };
+    static const char *const modes[] = { "STANDARD", "HIGH FPS" };
     bool title = g_state == ST_TITLE;
-    int inv = g_invert, snd = g_sound_on, haze = g_haze, fps = g_show_fps;
+    int inv = g_invert, snd = g_sound_on, haze = g_haze, fps = g_show_fps, q = g_quality, di = g_dither;
     gm_row_t rows[] = { GM_ACT(title ? "BACK" : "RESUME"), GM_ACT(title ? "START A RUN" : "RESTART RUN"),
                         GM_OPT("PITCH", pitch, 2, &inv), GM_OPT("SOUND", onoff, 2, &snd), GM_OPT("HAZE", onoff, 2, &haze),
+                        GM_OPT("MODE", modes, 2, &q), GM_OPT("DITHER", onoff, 2, &di),
                         GM_OPT("SHOW FPS", onoff, 2, &fps), GM_ACT("EXIT") };
-    int r = menu_rows("GORGEWING", rows, 7);
-    if (inv != g_invert || snd != g_sound_on || haze != g_haze || fps != g_show_fps) {   /* left/right: saved */
+    int r = menu_rows("GORGEWING", rows, 9);
+    if (inv != g_invert || snd != g_sound_on || haze != g_haze || fps != g_show_fps || q != g_quality ||
+        di != g_dither) {   /* left/right: saved */
         g_invert = inv;
         g_sound_on = snd;
         g_show_fps = fps;
+        if (q != g_quality || di != g_dither) {
+            g_quality = q;
+            g_dither = di;
+            e3d_set_quality(g_e, g_quality ? E3D_QUALITY_FAST : E3D_QUALITY_STANDARD);
+            e3d_params_get(g_e)->dither = g_dither;
+        }
         if (haze != g_haze) {
             g_haze = haze;
             e3d_params_get(g_e)->fog_density = g_haze ? FOG_DENS : 0.f;
@@ -3043,6 +3074,10 @@ int main(int argc, char **argv)
             nosound = true;
         else if (!strcmp(argv[i], "nohaze"))
             g_haze = false;
+        else if (!strcmp(argv[i], "hifps"))
+            g_quality = 1;
+        else if (!strcmp(argv[i], "dither"))
+            g_dither = true;
         else if (!strcmp(argv[i], "secs") && i + 1 < argc)
             secs = atoi(argv[++i]);
     }
@@ -3094,6 +3129,8 @@ int main(int argc, char **argv)
     par->fog_density = g_haze ? FOG_DENS : 0.f;
     par->fog_rgb565 = rgb565(FOG_RGB);
     par->fog_keep_bg = true;
+    par->dither = g_dither;
+    e3d_set_quality(e, g_quality ? E3D_QUALITY_FAST : E3D_QUALITY_STANDARD);
 
     g_snd_lock = papp_mutex_create(false);
     papp_audio_cfg_t acfg = { .rate = SR, .channels = 1, .format = PAPP_AUDIO_S16, .latency_ms = 60 };

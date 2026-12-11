@@ -549,6 +549,10 @@ Pass `NULL` to either call to go back to the clear colour.
   - `e3d_sprite_draw(px, stride, w, h, x, y, &s)` draws it, clipped to the frame;
     `e3d_sprite_draw_tinted` draws a MONO sprite in any colour (one icon or font sheet,
     many colours); `e3d_sprite_draw_part` draws a rectangle of it (a sprite sheet's frame).
+  - `tools/make_logo.py NAME -o logo.png --cell 5 --top FFFFFF --bottom FFD070 --glow FF7A00`
+    makes a title logo from the engine's own font (rounded strokes, a gradient, a rim and a
+    glow); `make_sprite.py logo.png -o logo.h --format rgba` turns it into a sprite. Every game
+    in `game/` draws its title this way (about 30-50 KB of app each).
   - Sprites were contributed by Mallow (youkorr).
 
 ---

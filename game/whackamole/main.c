@@ -11,15 +11,30 @@
  * Controls:
  *   touch                tap a mole to whack it; tap to start a round
  *   A / START            start a round (title and game-over screens)
+ *   Y                    continue the saved round (title)
+ *   the II button, START pause (during a round; the button is left of the X)
  *   B, or the X button   exit (the button is in the bottom-right corner)
  *
- * The best score is kept in /sd/data/whackamole/best.txt.
+ * The pause menu: RESUME, MODE (STANDARD / HIGH FPS), SAVE GAME, SAVE AND EXIT, EXIT.
+ * Tap a row (MODE: a tap switches it), or up/down and A, left/right for MODE, B / START
+ * to resume. The title has CONTINUE (when a round is saved) and MODE buttons; a tap
+ * anywhere else starts a new round. After a pause or Continue, "READY" for 2 s.
+ *
+ * The best score is kept in /sd/data/whackamole/best.txt, the settings (quality=0/1,
+ * High FPS) in settings.txt, and a saved round (score, combo, time left, hits, taps,
+ * escaped; the difficulty follows from the time left) in save.txt. The save stays
+ * after Continue and is removed when a round ends.
  *
  * Arguments: `auto` = the computer plays (attract mode, for testing);
- *            `fps` = show the frame rate.
+ *            `fps` = show the frame rate;
+ *            `hifps` = start in High FPS mode (not saved);
+ *            `savetest` = the computer plays and saves after 10 s, then exits;
+ *            `continue` = load the saved round at start and go straight into it.
  */
 #include "papp/papp.h"
 #include "e3d.h"
+#include "e3d_sprite.h"
+#include "logo.h"   /* the title logo */
 
 #include <math.h>
 #include <stdio.h>
@@ -473,7 +488,7 @@ typedef struct {       /* a ring on the screen where a tap landed */
     bool  hit;
 } tapfx_t;
 
-enum { G_TITLE, G_PLAY, G_OVER };
+enum { G_TITLE, G_PLAY, G_OVER, G_PAUSE };
 
 #define MAX_SPARKS 48
 #define MAX_POPUPS 10
@@ -488,11 +503,62 @@ static float   g_time_left, g_spawn_t, g_t, g_shake, g_over_t;
 static int     g_score, g_best, g_combo, g_hits, g_taps, g_escaped;
 static bool    g_new_best, g_auto, g_show_fps;
 static float   g_fps;
+static bool    g_fast;          /* High FPS mode */
+#define COUNT_S 2.f
+static float   g_count;         /* "READY" before play goes on (after a pause or Continue) */
+static int     s_last_tick = -1;
+static char    g_note[24];      /* a short message ("GAME SAVED") ... */
+static float   g_note_t;        /* ... and how long it stays */
 
 static float frand(void) { return (float)rand() / (float)RAND_MAX; }
 
-/* ── Best score ──────────────────────────────────────────────────────────── */
-#define BEST_PATH "/sd/data/whackamole/best.txt"
+static void note(const char *s)
+{
+    snprintf(g_note, sizeof(g_note), "%s", s);
+    g_note_t = 1.5f;
+}
+
+/* ── Best score, settings and the saved round ────────────────────────────── */
+#define DATA_DIR      "/sd/data/whackamole"
+#define BEST_PATH     DATA_DIR "/best.txt"
+#define SETTINGS_PATH DATA_DIR "/settings.txt"
+#define SAVE_PATH     DATA_DIR "/save.txt"
+
+static void data_dir(void)
+{
+    mkdir("/sd/data", 0777);
+    mkdir(DATA_DIR, 0777);
+}
+
+/* key=value lines; a file from before a key was added just lacks it */
+static void settings_load(void)
+{
+    FILE *f = fopen(SETTINGS_PATH, "r");
+    if (!f)
+        return;
+    char line[64];
+    int v;
+    while (fgets(line, sizeof(line), f))
+        if (sscanf(line, "quality=%d", &v) == 1)
+            g_fast = v != 0;
+    fclose(f);
+}
+
+static void settings_save(void)
+{
+    data_dir();
+    FILE *f = fopen(SETTINGS_PATH, "w");
+    if (f) {
+        fprintf(f, "quality=%d\n", g_fast ? 1 : 0);
+        fclose(f);
+    } else
+        papp_log("whackamole: could not save the settings\n");
+}
+
+static void apply_quality(e3d_t *e)
+{
+    e3d_set_quality(e, g_fast ? E3D_QUALITY_FAST : E3D_QUALITY_STANDARD);
+}
 
 static void best_load(void)
 {
@@ -506,8 +572,7 @@ static void best_load(void)
 
 static void best_save(void)
 {
-    mkdir("/sd/data", 0777);
-    mkdir("/sd/data/whackamole", 0777);
+    data_dir();
     FILE *f = fopen(BEST_PATH, "w");
     if (f) {
         fprintf(f, "%d\n", g_best);
@@ -542,6 +607,85 @@ static void reset_round(void)
     g_spawn_t = 0.8f;
     g_score = g_combo = g_hits = g_taps = g_escaped = 0;
     g_new_best = false;
+    g_count = 0;
+    s_last_tick = -1;
+}
+
+/* The saved round: "WHACKAMOLE 1" (the format), then key=value lines. The moles on the
+ * board are not kept: it goes on with an empty board after "READY". */
+static bool g_has_save;
+static int  g_save_score, g_save_secs;
+
+/* v: score, combo, time left (ms), hits, taps, escaped */
+static bool save_read(int v[6])
+{
+    FILE *f = fopen(SAVE_PATH, "r");
+    if (!f)
+        return false;
+    bool ok = fscanf(f, "WHACKAMOLE 1 score=%d combo=%d time=%d hits=%d taps=%d escaped=%d", &v[0], &v[1], &v[2],
+                     &v[3], &v[4], &v[5]) == 6 &&
+              v[0] >= 0 && v[1] >= 0 && v[2] > 0 && v[2] <= (int)(ROUND_S * 1000.f) && v[3] >= 0 && v[4] >= v[3] &&
+              v[5] >= 0;
+    fclose(f);
+    return ok;
+}
+
+static void save_peek(void)
+{
+    int v[6];
+    g_has_save = save_read(v);
+    if (g_has_save) {
+        g_save_score = v[0];
+        g_save_secs = (v[2] + 999) / 1000;
+    }
+}
+
+static bool save_round(void)
+{
+    if (g_game != G_PLAY && g_game != G_PAUSE)
+        return false;
+    data_dir();
+    FILE *f = fopen(SAVE_PATH, "w");
+    if (!f) {
+        papp_log("whackamole: cannot write %s\n", SAVE_PATH);
+        return false;
+    }
+    int ms = (int)(g_time_left * 1000.f);
+    if (ms < 1)
+        ms = 1;
+    fprintf(f, "WHACKAMOLE 1\nscore=%d\ncombo=%d\ntime=%d\nhits=%d\ntaps=%d\nescaped=%d\n", g_score, g_combo, ms, g_hits,
+            g_taps, g_escaped);
+    bool ok = fclose(f) == 0;
+    if (ok) {
+        g_has_save = true;
+        g_save_score = g_score;
+        g_save_secs = (ms + 999) / 1000;
+    }
+    papp_log("whackamole: %s, score %d, %.1f s left\n", ok ? "saved" : "could not save", g_score,
+             (double)g_time_left);
+    return ok;
+}
+
+/* the saved round, back in play after "READY"; the save stays until a round ends */
+static bool load_round(void)
+{
+    int v[6];
+    if (!save_read(v)) {
+        papp_log("whackamole: no saved round, or it is damaged\n");
+        g_has_save = false;
+        return false;
+    }
+    reset_round();
+    g_score = v[0];
+    g_combo = v[1];
+    g_time_left = (float)v[2] / 1000.f;
+    g_hits = v[3];
+    g_taps = v[4];
+    g_escaped = v[5];
+    g_game = G_PLAY;
+    g_count = COUNT_S;
+    papp_log("whackamole: continued, score %d, %.1f s left\n", g_score, (double)g_time_left);
+    return true;
 }
 
 static void add_popup(float x, float y, float z, const char *text, uint16_t color)
@@ -570,6 +714,8 @@ static void add_tapfx(float x, float y, bool hit)
 
 static void burst(float x, float y, float z, int n, int32_t color, float speed)
 {
+    if (g_fast)
+        n = (n + 1) / 2;   /* High FPS: half the pieces */
     for (int i = 0; i < MAX_SPARKS && n > 0; i++) {
         spark_t *s = &g_spark[i];
         if (s->alive)
@@ -822,8 +968,17 @@ static void auto_play(const e3d_camera *cam, float dt, bool playing)
 /* ── Input ───────────────────────────────────────────────────────────────── */
 #define MAX_TOUCH 5
 
+/* The pause button, left of the exit button (shown during a round). */
+#define PAUSE_X    (EXIT_X - EXIT_W - 10)
+
+static bool in_box(float x, float y, int bx, int by, int bw, int bh, int pad)
+{
+    return x >= (float)(bx - pad) && x < (float)(bx + bw + pad) && y >= (float)(by - pad) && y < (float)(by + bh + pad);
+}
+
 typedef struct {
-    bool  start, quit;
+    bool  start, quit, pause;
+    uint32_t btn;                /* buttons pressed this frame */
     int   ntaps;                 /* new fingers down this frame */
     float tx[MAX_TOUCH], ty[MAX_TOUCH];
 } input_t;
@@ -832,15 +987,15 @@ static uint32_t s_prev_btn;
 static int s_touch_n;
 static float s_touch_x[MAX_TOUCH], s_touch_y[MAX_TOUCH];
 
-static input_t read_input(papp_surface_t *surf)
+/* pause_btn: the pause button is on screen (taps on it pause, never whack) */
+static input_t read_input(papp_surface_t *surf, bool pause_btn)
 {
     input_t in = { 0 };
     papp_gamepad_t pad = { 0 };
     uint32_t held = papp_input_gamepad(0, &pad) ? pad.buttons : 0;
     uint32_t press = held & ~s_prev_btn;
     s_prev_btn = held;
-    if (press & PAPP_BTN_B)
-        in.quit = true;
+    in.btn = press;   /* B: exit, or resume in the pause menu (the caller decides) */
     if (press & (PAPP_BTN_START | PAPP_BTN_SELECT | PAPP_BTN_A))
         in.start = true;
 
@@ -859,6 +1014,10 @@ static input_t read_input(papp_surface_t *surf)
         }
         if (!seen && x >= EXIT_X - EXIT_PAD && y >= EXIT_Y - EXIT_PAD) {
             in.quit = true;      /* the exit button */
+            continue;
+        }
+        if (!seen && pause_btn && in_box(x, y, PAUSE_X, EXIT_Y, EXIT_W, EXIT_H, EXIT_PAD)) {
+            in.pause = true;
             continue;
         }
         if (!seen) {
@@ -968,21 +1127,91 @@ static void ring(uint16_t *px, int stride, float cx, float cy, float r, float th
         }
 }
 
-/* The exit button: a dark box with a light border and an X. */
-static void draw_exit(uint16_t *px, int stride)
+/* A dark box with a light border (its corners cut), as the buttons are drawn. */
+static void box(uint16_t *px, int stride, int bx, int by, int bw, int bh, uint16_t edge)
 {
-    const uint16_t edge = PAPP_RGB565(230, 230, 230);
-    for (int y = EXIT_Y; y < EXIT_Y + EXIT_H; y++)
-        for (int x = EXIT_X; x < EXIT_X + EXIT_W; x++) {
-            bool border = y == EXIT_Y || y == EXIT_Y + EXIT_H - 1 || x == EXIT_X || x == EXIT_X + EXIT_W - 1;
-            bool corner = (y == EXIT_Y || y == EXIT_Y + EXIT_H - 1) && (x == EXIT_X || x == EXIT_X + EXIT_W - 1);
+    for (int y = by; y < by + bh; y++)
+        for (int x = bx; x < bx + bw; x++) {
+            bool border = y == by || y == by + bh - 1 || x == bx || x == bx + bw - 1;
+            bool corner = (y == by || y == by + bh - 1) && (x == bx || x == bx + bw - 1);
             if (corner)
                 continue;
             uint16_t c = px[y * stride + x];
             px[y * stride + x] = border ? edge : (uint16_t)((c >> 2) & 0x39E7);   /* a quarter as bright */
         }
+}
+
+/* The exit button: a box with an X. */
+static void draw_exit(uint16_t *px, int stride)
+{
+    box(px, stride, EXIT_X, EXIT_Y, EXIT_W, EXIT_H, PAPP_RGB565(230, 230, 230));
     e3d_text(px, stride, W, H, EXIT_X + (EXIT_W - 9) / 2, EXIT_Y + (EXIT_H - 14) / 2, "X",
              PAPP_RGB565(255, 110, 100), 2);
+}
+
+/* The pause button: a box with two bars. */
+static void draw_pause_btn(uint16_t *px, int stride)
+{
+    box(px, stride, PAUSE_X, EXIT_Y, EXIT_W, EXIT_H, PAPP_RGB565(230, 230, 230));
+    for (int y = EXIT_Y + 4; y < EXIT_Y + EXIT_H - 4; y++)
+        for (int k = 0; k < 3; k++) {
+            px[y * stride + PAUSE_X + 7 + k] = 0xFFFF;
+            px[y * stride + PAUSE_X + 12 + k] = 0xFFFF;
+        }
+}
+
+/* A menu row: a box the width of the row with its label in the middle; the selected
+ * row has a yellow edge. */
+static void button(uint16_t *px, int stride, int bx, int by, int bw, int bh, const char *s, bool sel)
+{
+    box(px, stride, bx, by, bw, bh, sel ? PAPP_RGB565(255, 220, 60) : PAPP_RGB565(200, 200, 200));
+    int w = (int)strlen(s) * 12 - 2;
+    text_sh(px, stride, bx + (bw - w) / 2, by + (bh - 14) / 2, s, sel ? PAPP_RGB565(255, 220, 60) : 0xFFFF, 2);
+}
+
+static const char *mode_label(void) { return g_fast ? "MODE: HIGH FPS" : "MODE: STANDARD"; }
+
+/* The pause menu: rows to tap */
+enum { PM_RESUME, PM_MODE, PM_SAVE, PM_SAVE_EXIT, PM_EXIT, PM_N };
+#define PM_W 220
+#define PM_H 24
+#define PM_X ((W - PM_W) / 2)
+static int g_psel;
+static int pm_y(int i) { return 66 + i * (PM_H + 6); }
+
+static int pm_hit(float x, float y)
+{
+    for (int i = 0; i < PM_N; i++)
+        if (in_box(x, y, PM_X, pm_y(i), PM_W, PM_H, 2))
+            return i;
+    return -1;
+}
+
+static void draw_pause(uint16_t *px, int stride)
+{
+    static const char *const lab[PM_N] = { "RESUME", NULL, "SAVE GAME", "SAVE AND EXIT", "EXIT" };
+    dim(px, stride, 0, H);
+    text_c(px, stride, 32, "PAUSED", PAPP_RGB565(255, 220, 60), 3);
+    for (int i = 0; i < PM_N; i++)
+        button(px, stride, PM_X, pm_y(i), PM_W, PM_H, i == PM_MODE ? mode_label() : lab[i], i == g_psel);
+}
+
+/* The title's buttons: Continue (when a round is saved) and the mode */
+#define TB_W      300
+#define TB_H      22
+#define TB_X      ((W - TB_W) / 2)
+#define TB_CONT_Y 152
+#define TB_MODE_Y 180
+
+/* the title logo: a sprite made by tools/make_logo.py and tools/make_sprite.py, centred where
+ * the title text of that scale would be; false if it cannot be used (then draw the text) */
+static bool title_logo(uint16_t *px, int stride, int w, int h, int y, int scale, const uint8_t *blob, size_t n)
+{
+    e3d_sprite s;
+    if (!e3d_sprite_from_blob(&s, blob, n) || s.w > w)
+        return false;
+    e3d_sprite_draw(px, stride, w, h, (w - s.w) / 2, y - (s.h - 7 * scale) / 2, &s);
+    return true;
 }
 
 static void draw_hud(uint16_t *px, int stride, const e3d_camera *cam)
@@ -1011,7 +1240,7 @@ static void draw_hud(uint16_t *px, int stride, const e3d_camera *cam)
         text_sh(px, stride, (int)sx - w / 2, (int)sy, p->text, p->color, 2);
     }
 
-    if (g_game == G_PLAY) {
+    if (g_game == G_PLAY || g_game == G_PAUSE) {
         snprintf(t, sizeof(t), "SCORE %d", g_score);
         text_sh(px, stride, 6, 6, t, 0xFFFF, 2);
         int secs = (int)ceilf(g_time_left);
@@ -1023,14 +1252,24 @@ static void draw_hud(uint16_t *px, int stride, const e3d_camera *cam)
             snprintf(t, sizeof(t), "COMBO X%d", mult);
             text_c(px, stride, 26, t, yellow, 2);
         }
+        if (g_game == G_PAUSE)
+            draw_pause(px, stride);
+        else if (g_count > 0)
+            text_c(px, stride, 100, g_count > 0.5f ? "READY" : "GO", yellow, 4);
     } else if (g_game == G_TITLE) {
-        dim(px, stride, 36, 150);
-        text_c(px, stride, 48, "WHACK-A-MOLE", yellow, 4);
+        dim(px, stride, 36, 208);
+        if (!title_logo(px, stride, W, H, 48, 4, logo, sizeof logo))
+            text_c(px, stride, 48, "WHACK-A-MOLE", yellow, 4);
         text_c(px, stride, 86, "3D", 0xFFFF, 3);
         if (((int)(g_t * 2.f)) & 1)
             text_c(px, stride, 116, "TAP TO START", 0xFFFF, 2);
         snprintf(t, sizeof(t), "BEST %d", g_best);
         text_c(px, stride, 136, t, PAPP_RGB565(180, 220, 255), 1);
+        if (g_has_save) {
+            snprintf(t, sizeof(t), "CONTINUE  %d PTS  %d S", g_save_score, g_save_secs);
+            button(px, stride, TB_X, TB_CONT_Y, TB_W, TB_H, t, false);
+        }
+        button(px, stride, TB_X, TB_MODE_Y, TB_W, TB_H, mode_label(), false);
         text_sh(px, stride, 4, H - 10, "TAP THE MOLES", 0xFFFF, 1);
     } else {
         dim(px, stride, 30, 180);
@@ -1049,16 +1288,110 @@ static void draw_hud(uint16_t *px, int stride, const e3d_camera *cam)
         if (g_over_t > 1.2f && (((int)(g_t * 2.f)) & 1))
             text_c(px, stride, 154, "TAP TO PLAY AGAIN", 0xFFFF, 1);
     }
+    if (g_note_t > 0)
+        text_c(px, stride, 216, g_note, 0xFFFF, 1);
+}
+
+/* The round ends: the best score, and a saved round is spent */
+static void round_over(void)
+{
+    g_time_left = 0;
+    g_game = G_OVER;
+    g_over_t = 0;
+    s_last_tick = -1;
+    for (int r = 0; r < GRID; r++)   /* everyone ducks */
+        for (int c = 0; c < GRID; c++)
+            if (g_mole[r][c].state == M_RISE || g_mole[r][c].state == M_UP)
+                g_mole[r][c].state = M_FALL;
+    sfx_at(784.f, 784.f, 120, WAVE_SQUARE, 0.18f, 0);
+    sfx_at(587.f, 587.f, 120, WAVE_SQUARE, 0.18f, 140);
+    sfx_at(392.f, 300.f, 300, WAVE_SQUARE, 0.18f, 280);
+    if (g_score > g_best) {
+        g_best = g_score;
+        g_new_best = true;
+        best_save();
+    }
+    if (g_has_save) {
+        remove(SAVE_PATH);
+        g_has_save = false;
+    }
+    papp_log("whackamole: score %d, hits %d of %d taps, escaped %d\n", g_score, g_hits, g_taps, g_escaped);
+}
+
+static void start_round(void)
+{
+    reset_round();
+    g_game = G_PLAY;
+    sfx(500.f, 1000.f, 120, WAVE_TRI, 0.2f);
+}
+
+static void toggle_mode(e3d_t *e)
+{
+    g_fast = !g_fast;
+    apply_quality(e);
+    settings_save();
+    sfx(600.f, 900.f, 60, WAVE_TRI, 0.14f);
+}
+
+/* The pause menu's input; returns false to exit the game */
+static bool pause_input(const input_t *in, e3d_t *e)
+{
+    int act = -1;
+    for (int i = 0; i < in->ntaps && act < 0; i++) {
+        int r = pm_hit(in->tx[i], in->ty[i]);
+        if (r >= 0)
+            act = g_psel = r;
+    }
+    if (in->btn & PAPP_BTN_UP)
+        g_psel = (g_psel + PM_N - 1) % PM_N;
+    if (in->btn & PAPP_BTN_DOWN)
+        g_psel = (g_psel + 1) % PM_N;
+    if (g_psel == PM_MODE && (in->btn & (PAPP_BTN_LEFT | PAPP_BTN_RIGHT)))
+        act = PM_MODE;
+    if (in->btn & PAPP_BTN_A)
+        act = g_psel;
+    if (in->btn & (PAPP_BTN_B | PAPP_BTN_START))
+        act = PM_RESUME;
+    switch (act) {
+    case PM_RESUME:
+        g_game = G_PLAY;
+        g_count = COUNT_S;
+        sfx(500.f, 1000.f, 120, WAVE_TRI, 0.2f);
+        break;
+    case PM_MODE:
+        toggle_mode(e);
+        break;
+    case PM_SAVE:
+    case PM_SAVE_EXIT: {
+        bool ok = save_round();
+        note(ok ? "GAME SAVED" : "COULD NOT SAVE");
+        if (ok && act == PM_SAVE_EXIT)
+            return false;
+        break;
+    }
+    case PM_EXIT:
+        return false;
+    default:
+        break;
+    }
+    return true;
 }
 
 /* ── Main ────────────────────────────────────────────────────────────────── */
 int main(int argc, char **argv)
 {
+    bool hifps = false, savetest = false, cont = false;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "auto"))
             g_auto = true;
         else if (!strcmp(argv[i], "fps"))
             g_show_fps = true;
+        else if (!strcmp(argv[i], "hifps"))
+            hifps = true;
+        else if (!strcmp(argv[i], "savetest"))
+            savetest = g_auto = true;
+        else if (!strcmp(argv[i], "continue"))
+            cont = true;
     }
     srand((unsigned)papp_time_us());
 
@@ -1093,6 +1426,10 @@ int main(int argc, char **argv)
     par->shadow_y = 1.f;
     par->shadow_dark = 0.55f;
     par->clear_rgb565 = PAPP_RGB565(110, 170, 225);
+    settings_load();
+    if (hifps)
+        g_fast = true;   /* for this run only */
+    apply_quality(e);
 
     /* sound */
     g_snd_lock = papp_mutex_create(false);
@@ -1106,13 +1443,17 @@ int main(int argc, char **argv)
     }
 
     best_load();
+    save_peek();
     reset_round();
     if (g_auto)
         g_game = G_PLAY;
+    if (cont)
+        load_round();
 
     e3d_camera *cam = e3d_cam(e);
     int64_t last = papp_time_us(), perf_t0 = last;
-    int last_tick = -1, perf_n = 0, perf_geom = 0, perf_raster = 0;
+    int perf_n = 0, perf_geom = 0, perf_raster = 0;
+    float play_s = 0;   /* seconds of play, for `savetest` */
     while (!papp_exit_requested()) {
         int64_t now = papp_time_us();
         float dt = (float)(now - last) * 1e-6f;
@@ -1132,61 +1473,83 @@ int main(int argc, char **argv)
             cam->tilt = 0;
         }
 
-        input_t in = read_input(surf);
-        if (in.quit)
+        input_t in = read_input(surf, g_game == G_PLAY);
+        /* B exits, except in the pause menu, where it resumes */
+        if (in.quit || ((in.btn & PAPP_BTN_B) && g_game != G_PAUSE))
             break;
+        if (g_note_t > 0)
+            g_note_t -= dt;
 
-        if (g_game == G_PLAY) {
+        bool frozen = false;   /* paused, or "READY": the moles wait */
+        if (g_game == G_PLAY && (in.pause || (in.btn & PAPP_BTN_START))) {
+            g_game = G_PAUSE;
+            g_psel = PM_RESUME;
+            sfx(700.f, 400.f, 80, WAVE_TRI, 0.14f);
+            frozen = true;
+        } else if (g_game == G_PAUSE) {
+            if (!pause_input(&in, e))
+                break;
+            frozen = true;
+        } else if (g_game == G_PLAY && g_count > 0) {
+            g_count -= dt;
+            frozen = true;
+        } else if (g_game == G_PLAY) {
             if (g_auto)
                 auto_play(cam, dt, true);
             for (int i = 0; i < in.ntaps; i++)
                 whack(cam, in.tx[i], in.ty[i], true);
             g_time_left -= dt;
+            play_s += dt;
             int secs = (int)ceilf(g_time_left);
-            if (secs <= 5 && secs > 0 && secs != last_tick) {
+            if (secs <= 5 && secs > 0 && secs != s_last_tick) {
                 sfx(1000.f, 1000.f, 40, WAVE_SQUARE, 0.12f);
-                last_tick = secs;
+                s_last_tick = secs;
             }
-            if (g_time_left <= 0) {
-                g_time_left = 0;
-                g_game = G_OVER;
-                g_over_t = 0;
-                last_tick = -1;
-                for (int r = 0; r < GRID; r++)   /* everyone ducks */
-                    for (int c = 0; c < GRID; c++)
-                        if (g_mole[r][c].state == M_RISE || g_mole[r][c].state == M_UP)
-                            g_mole[r][c].state = M_FALL;
-                sfx_at(784.f, 784.f, 120, WAVE_SQUARE, 0.18f, 0);
-                sfx_at(587.f, 587.f, 120, WAVE_SQUARE, 0.18f, 140);
-                sfx_at(392.f, 300.f, 300, WAVE_SQUARE, 0.18f, 280);
-                if (g_score > g_best) {
-                    g_best = g_score;
-                    g_new_best = true;
-                    best_save();
-                }
-                papp_log("whackamole: score %d, hits %d of %d taps, escaped %d\n", g_score, g_hits, g_taps,
-                         g_escaped);
+            if (g_time_left <= 0)
+                round_over();
+            else if (savetest && play_s >= 10.f) {
+                papp_log("whackamole: savetest %s\n", save_round() ? "saved" : "could not save");
+                break;
             }
         } else if (g_game == G_TITLE) {
             /* attract: moles pop up and get whacked on their own */
             auto_play(cam, dt, false);
-            if (in.start) {
-                reset_round();
-                g_game = G_PLAY;
-                sfx(500.f, 1000.f, 120, WAVE_TRI, 0.2f);
+            /* a tap on a button, else anywhere: a new round */
+            int act = 0;   /* 1 new round, 2 continue, 3 mode */
+            for (int i = 0; i < in.ntaps && !act; i++) {
+                if (g_has_save && in_box(in.tx[i], in.ty[i], TB_X, TB_CONT_Y, TB_W, TB_H, 2))
+                    act = 2;
+                else if (in_box(in.tx[i], in.ty[i], TB_X, TB_MODE_Y, TB_W, TB_H, 2))
+                    act = 3;
+                else
+                    act = 1;
             }
+            if (!act && (in.btn & PAPP_BTN_Y) && g_has_save)
+                act = 2;
+            if (!act && in.start)
+                act = 1;
+            if (act == 1)
+                start_round();
+            else if (act == 2) {
+                if (load_round())
+                    sfx(500.f, 1000.f, 120, WAVE_TRI, 0.2f);
+                else
+                    note("THE SAVE IS DAMAGED");
+            } else if (act == 3)
+                toggle_mode(e);
         } else {
             g_over_t += dt;
-            if ((g_over_t > 1.2f && in.start) || (g_auto && g_over_t > 3.f)) {
-                reset_round();
-                g_game = G_PLAY;
-                sfx(500.f, 1000.f, 120, WAVE_TRI, 0.2f);
-            }
+            if ((g_over_t > 1.2f && in.start) || (g_auto && g_over_t > 3.f))
+                start_round();
         }
 
         /* after time is up the last moles only go down */
-        update_moles(dt, g_game == G_PLAY, g_game != G_OVER);
-        update_fx(dt);
+        if (!frozen) {
+            update_moles(dt, g_game == G_PLAY, g_game != G_OVER);
+            if (g_game != G_PAUSE)
+                update_fx(dt);
+        } else if (g_game == G_PLAY)
+            update_fx(dt);   /* "READY": the last sparks settle */
 
         /* a hit shakes the view a little */
         if (g_shake > 0) {
@@ -1202,6 +1565,8 @@ int main(int argc, char **argv)
         e3d_end(e);
         draw_hud(px, stride, cam);
         draw_exit(px, stride);
+        if (g_game == G_PLAY)
+            draw_pause_btn(px, stride);
         if (g_show_fps) {
             char t[16];
             snprintf(t, sizeof(t), "%d FPS", (int)(g_fps + 0.5f));
