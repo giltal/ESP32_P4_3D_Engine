@@ -24,8 +24,8 @@ Checked on the host (`E3D_HOST`), comparing this engine with `main`:
 
 | `e3d_params` / API | default | pixels | on the board |
 |---|---|---|---|
-| faster smooth and floor rows | on | identical | the row loop is about a fifth shorter in RISC-V code; frame rate not measured yet |
-| `precompute_setup`, `prepare_bands` | off | identical | on in Karting HD; triangles over 2 bands or 3: being measured |
+| faster smooth and floor rows | on | identical | rows 10.2 to 9.4 million cycles on one frame; 24.7 to 25.4 / 25.9 fps with the next line |
+| `precompute_setup`, `prepare_bands` | off | identical | on in Karting HD; set up ahead from 2 bands: 25.4 / 25.9 fps, from 3: 24.9 / 24.9 |
 | `constant_spans` | off | identical | on in Karting HD: 35,000 to 85,000 pixels a frame take it |
 | `fast_fog` | off | identical | on in Karting HD |
 | `fast_dither` | off | identical | not measured |
@@ -61,6 +61,14 @@ Rows there are 9 pixels on average, so what a row costs before its pixels was as
 pixels themselves. The faster rows take the dither and mode tests, and the knee between the
 triangle's two edges, out of that loop.
 
+Karting HD starts every race on the same frame (6,392 triangle-band pairs, 36,783 rows, 317,290
+pixels), so its first log line compares builds directly:
+
+| build | setting triangles up | their rows |
+|---|---|---|
+| before the faster rows (Karting HD 0.8) | 3.5 million cycles | 10.2 million cycles |
+| faster rows, set up ahead from 2 bands (0.9) | 3.0 million cycles | 9.4 million cycles |
+
 ## A fix in High FPS
 
 At a render scale under 100%, a game's background rows were drawn at the smaller width. Space
@@ -76,6 +84,7 @@ width and the columns the smaller frame needs are taken from it. At 100% nothing
 | round karts only where they are big on the screen | 21.2 / 20.8 |
 | launcher built with 128-byte L2 cache lines | 23.9 / 23.1 |
 | HUD side bars copied only where they changed | 24.7 (peaks 27.6) |
+| faster rows, triangles over 2 bands set up ahead | 25.4 / 25.9 (worst second 23.2 / 23.5) |
 
 Space Karting at 320x240 runs at 31 to 37 on the same board.
 
