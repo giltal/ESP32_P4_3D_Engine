@@ -32,6 +32,7 @@ The repository also has:
   down a canyon, and [Space Karting](#a-sixth-game-space-karting), flying kart races with bonuses,
   for up to four players on four consoles over ESP-NOW.
 - A **[user guide](docs/GUIDE.md)**.
+- **[Faster rendering](docs/PERFORMANCE.md)**: the speed switches and what each measured on the board.
 
 All the screenshots on this page come straight from a Guition JC1060P470C board (7"
 1024x600 panel). The engine draws 400x240, and the PPA scales it up 2.5x. The frame

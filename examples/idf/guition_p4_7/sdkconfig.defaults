@@ -14,3 +14,6 @@ CONFIG_FREERTOS_HZ=1000
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=16384
 # the engine is speed-bound; the component itself builds with -O2 either way
 CONFIG_COMPILER_OPTIMIZATION_PERF=y
+# L2 cache lines of 128 bytes instead of 64: PSRAM is read and written in longer bursts, at no
+# cost in internal RAM. Measured +2.5 fps in Karting HD (docs/PERFORMANCE.md)
+CONFIG_CACHE_L2_CACHE_LINE_128B=y
