@@ -116,6 +116,11 @@ typedef struct {
     uint32_t setup_hits, setup_misses;
     uint32_t prepared_uses, constant_pixels;
     int64_t copy_us;               /* this frame: writing bands out to the target */
+    int64_t bg_us, tris_us;        /* this frame: the background rows and clears, the primitives */
+    /* e3d_params.profile: smooth-shaded triangles, in CPU cycles: preparing a triangle for a band,
+     * then its rows; and how many triangle-band pairs, rows and pixels */
+    uint64_t cyc_setup, cyc_rows;
+    uint32_t prof_calls, prof_rows, prof_px;
 } tile_t;
 
 typedef struct {
@@ -2052,8 +2057,21 @@ static void setup_prepare(e3d_t *e)
         if(t->setup)memset(t->setup,0,n);
     }
 }
+static inline uint32_t cycles(void)
+{
+#if defined(E3D_HOST)
+    return 0;
+#else
+    uint32_t c;
+    __asm__ volatile("rdcycle %0" : "=r"(c));   /* as the launcher's GBA app reads it */
+    return c;
+#endif
+}
+
 E3D_FAST static void raster_tri(const e3d_t *e, const prim_t *p, tile_t *tl, setup_t *prepared)
 {
+    const bool prof = e->par.profile;
+    uint32_t c0 = prof ? cycles() : 0;
     int i0 = 0, i1 = 1, i2 = 2, t;
     if (p->y[i1] < p->y[i0]) { t = i0; i0 = i1; i1 = t; }
     if (p->y[i2] < p->y[i0]) { t = i0; i0 = i2; i2 = t; }
@@ -2260,11 +2278,20 @@ E3D_FAST static void raster_tri(const e3d_t *e, const prim_t *p, tile_t *tl, set
                 fabsf(drdy) < steep && fabsf(dgdy) < steep && fabsf(dbdy) < steep &&
                 hi <= (dither ? 255 - 8 - 2 : 255 - 2);   /* a dither step up to 7.5, 2 for rounding */
 
+    uint32_t c1 = 0;
+    if (prof) {
+        c1 = cycles();
+        tl->cyc_setup += c1 - c0;
+        tl->prof_calls++;
+        tl->prof_rows += (uint32_t)(ye - ys);
+    }
     for (int y = ys; y < ye; y++, xa += dxa, xb += dxb, row0 += W, wr += dwdy, rr += drdy, gr += dgdy, br += dbdy) {
         ROW_SPAN();
         int n = xe - xs;
         if (n <= 0)
             continue;
+        if (prof)
+            tl->prof_px += (uint32_t)n;
         uint16_t *fb = tl->c + row0 + xs;
         int32_t *zb = tl->z + row0 + xs;
         float dx = (float)xs + 0.5f - x0;
@@ -2351,6 +2378,8 @@ E3D_FAST static void raster_tri(const e3d_t *e, const prim_t *p, tile_t *tl, set
                 }
         }
     }
+    if (prof)
+        tl->cyc_rows += cycles() - c1;
 }
 #undef ROW_SPAN
 
@@ -2579,6 +2608,7 @@ E3D_FAST static void interleave_band(e3d_t *e, tile_t *tl, int y0, int y1)
 E3D_FAST static void raster_band(e3d_t *e, tile_t *tl, int band)
 {
     int W = e->w, y0 = band * TILE_H, y1 = y0 + TILE_H > e->h ? e->h : y0 + TILE_H, n = (y1 - y0) * W;
+    int64_t tb = now_us();
     tl->y0 = y0;
     tl->y1 = y1;
     if (e->bg_fn && e->interleave) {
@@ -2617,6 +2647,8 @@ E3D_FAST static void raster_band(e3d_t *e, tile_t *tl, int band)
     }
     fill32(tl->z, 0, sizeof(int32_t) * (size_t)n);
     fill32(tl->s, 0, (size_t)n);
+    int64_t tt = now_us();
+    tl->bg_us += tt - tb;
     for (int l = 0; l < NLAYERS; l++)
         for (int k = 0; k < e->threads; k++) {
             const bin_t *bin = &e->geo[k].bins[band * NLAYERS + l];
@@ -2637,6 +2669,7 @@ E3D_FAST static void raster_band(e3d_t *e, tile_t *tl, int band)
                 }
             }
         }
+    tl->tris_us += now_us() - tt;
     if (fog_on(e))
         fog_tile(e, tl);
     if (e->aa_tiled) {
@@ -2966,6 +2999,8 @@ void e3d_end(e3d_t *e)
     e->next_seam=0;
     e->tile[0].simd_pixels=e->tile[1].simd_pixels=0;
     e->tile[0].copy_us=e->tile[1].copy_us=0;
+    e->tile[0].bg_us=e->tile[1].bg_us=e->tile[0].tris_us=e->tile[1].tris_us=0;
+    for(int k=0;k<2;k++){e->tile[k].cyc_setup=e->tile[k].cyc_rows=0;e->tile[k].prof_calls=e->tile[k].prof_rows=e->tile[k].prof_px=0;}
     for(int k=0;k<e->threads;k++){
         e->tile[k].setup_hits=e->tile[k].setup_misses=0;
         e->tile[k].prepared_uses=e->tile[k].constant_pixels=0;
@@ -3007,6 +3042,13 @@ void e3d_end(e3d_t *e)
     e->st_frame.t_geom_us = (int)(t1 - e->t0);
     e->st_frame.t_raster_us = (int)(t2 - t1);
     e->st_frame.t_copy_us = (int)(e->tile[0].copy_us + e->tile[1].copy_us);
+    e->st_frame.t_bg_us = (int)(e->tile[0].bg_us + e->tile[1].bg_us);
+    e->st_frame.t_tris_us = (int)(e->tile[0].tris_us + e->tile[1].tris_us);
+    e->st_frame.cyc_setup = e->tile[0].cyc_setup + e->tile[1].cyc_setup;
+    e->st_frame.cyc_rows = e->tile[0].cyc_rows + e->tile[1].cyc_rows;
+    e->st_frame.prof_calls = e->tile[0].prof_calls + e->tile[1].prof_calls;
+    e->st_frame.prof_rows = e->tile[0].prof_rows + e->tile[1].prof_rows;
+    e->st_frame.prof_px = e->tile[0].prof_px + e->tile[1].prof_px;
     e->st = e->st_frame;
     e->prev = NULL;
     e->material_frame_active=false;
