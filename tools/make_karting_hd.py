@@ -50,8 +50,10 @@ def main():
         
         ("        if (now - log_t >= 5000000) {\n            const e3d_stats *st = e3d_get_stats(e);",
          "        if (now - log_t >= 5000000) {\n            const e3d_stats *st = e3d_get_stats(e);\n"
-         "            papp_log(\"karting_hd: mode %s, 3D %dx%d, writing out %.1f ms, tile buffers in PSRAM %d\\n\",\n"
-         "                     k_modes[g_quality], VW * HD, H * HD, st->t_copy_us / 1000.0, st->tile_bufs_psram);\n"
+         "            papp_log(\"karting_hd: mode %s, 3D %dx%d, writing out %.1f ms, tile buffers in PSRAM %d, internal RAM free %u KB (DMA %u KB)\\n\",\n"
+         "                     k_modes[g_quality], VW * HD, H * HD, st->t_copy_us / 1000.0, st->tile_bufs_psram,\n"
+         "                     (unsigned)(papp_mem_free_size(PAPP_MEM_FAST) / 1024),\n"
+         "                     (unsigned)(papp_mem_free_size(PAPP_MEM_FAST | PAPP_MEM_DMA) / 1024));\n"
          "            papp_log(\"karting_hd: dither %s, SIMD pixels %lu, constant-colour pixels %lu\\n\", g_dither ? \"on\" : \"off\", "
          "(unsigned long)st->simd_pixels, (unsigned long)st->constant_pixels);\n"
          "            papp_log(\"karting_hd: bands of %d rows; triangles set up ahead %lu, used %lu times\\n\", e3d_tile_height(), "
@@ -211,7 +213,7 @@ def main():
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from karting_hd_hud import hud_bars
     hud_bars(DST)
-    (DST / "version.txt").write_text("0.9.0\n")
+    (DST / "version.txt").write_text("0.9.1\n")
     print(DST)
 
 
