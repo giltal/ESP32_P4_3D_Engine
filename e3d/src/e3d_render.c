@@ -89,6 +89,7 @@ typedef struct {
     uint16_t *line;                /* render scale: one row stretched to the target width */
     int y0, y1;
     int in_psram;                  /* buffers that went to PSRAM, for e3d_stats */
+    int32_t t_bg, t_tris, t_copy;  /* this frame's raster time, for e3d_stats */
 } tile_t;
 
 typedef struct {
@@ -1869,9 +1870,19 @@ E3D_FAST static void copy_block(void *dst, const void *src, size_t n)
 E3D_FAST static void raster_band(e3d_t *e, tile_t *tl, int band)
 {
     int W = e->w, y0 = band * TILE_H, y1 = y0 + TILE_H > e->h ? e->h : y0 + TILE_H, n = (y1 - y0) * W;
+    int64_t t0 = now_us();
     tl->y0 = y0;
     tl->y1 = y1;
-    if (e->bg_fn) {
+    if (e->bg_fn && W != e->w0) {
+        /* render scale: the game's rows are made for the target's width (a game may look its
+         * columns up in a table of that width); draw them so and take the columns drawn */
+        for (int y = y0; y < y1; y++) {
+            uint16_t *row = tl->c + (y - y0) * W;
+            e->bg_fn(tl->line, y * e->h0 / e->h, e->w0, e->bg_ctx);
+            for (int x = 0; x < W; x++)
+                row[x] = tl->line[(2 * x + 1) * e->w0 / (2 * W)];
+        }
+    } else if (e->bg_fn) {
         for (int y = y0; y < y1; y++)
             e->bg_fn(tl->c + (y - y0) * W, y * e->h0 / e->h, W, e->bg_ctx);
     } else if (e->bg && W == e->w0 && e->h == e->h0) {
@@ -1891,6 +1902,7 @@ E3D_FAST static void raster_band(e3d_t *e, tile_t *tl, int band)
     }
     fill32(tl->z, 0, sizeof(int32_t) * (size_t)n);
     fill32(tl->s, 0, (size_t)n);
+    int64_t t1 = now_us();
     for (int l = 0; l < NLAYERS; l++)
         for (int k = 0; k < e->threads; k++) {
             const bin_t *bin = &e->geo[k].bins[band * NLAYERS + l];
@@ -1907,6 +1919,7 @@ E3D_FAST static void raster_band(e3d_t *e, tile_t *tl, int band)
         }
     if (fog_on(e))
         fog_tile(e, tl);
+    int64_t t2 = now_us();
     if (e->w != e->w0 || e->h != e->h0) {
         /* render scale: stretch each drawn row to the target's width, then write it to every
          * target row that shows it */
@@ -1929,6 +1942,9 @@ E3D_FAST static void raster_band(e3d_t *e, tile_t *tl, int band)
         for (int y = y0; y < y1; y++)
             memcpy(e->fb + y * e->stride, tl->c + (y - y0) * W, sizeof(uint16_t) * (size_t)W);
     }
+    tl->t_bg += (int32_t)(t1 - t0);
+    tl->t_tris += (int32_t)(t2 - t1);
+    tl->t_copy += (int32_t)(now_us() - t2);
 }
 
 static void raster(e3d_t *e, int tid)
@@ -1985,6 +2001,8 @@ void e3d_end(e3d_t *e)
     run(e, 0);
     int64_t t1 = now_us();
     e->next_band = 0;
+    for (int k = 0; k < 2; k++)
+        e->tile[k].t_bg = e->tile[k].t_tris = e->tile[k].t_copy = 0;
     if (fog_on(e))
         fog_table(e);
     run(e, 1);
@@ -2001,6 +2019,9 @@ void e3d_end(e3d_t *e)
         e->st_frame.t_geo_light_us += g->t_light;
     }
     e->st_frame.tile_bufs_psram = e->tile[0].in_psram + e->tile[1].in_psram;
+    e->st_frame.t_bg_us = (int)(e->tile[0].t_bg + e->tile[1].t_bg);
+    e->st_frame.t_tris_us = (int)(e->tile[0].t_tris + e->tile[1].t_tris);
+    e->st_frame.t_copy_us = (int)(e->tile[0].t_copy + e->tile[1].t_copy);
     e->st_frame.t_geom_us = (int)(t1 - e->t0);
     e->st_frame.t_raster_us = (int)(t2 - t1);
     e->st = e->st_frame;

@@ -210,6 +210,9 @@ typedef struct {
      * and of it the planar shadows, transforming the vertices and lighting them; the rest
      * is building and clipping the triangles */
     int t_geo_work_us, t_geo_shadow_us, t_geo_xform_us, t_geo_light_us;
+    /* where the rasterising goes, CPU time added over both cores: the background rows and
+     * buffer clears, the primitives (and fog), and writing the bands out to the target */
+    int t_bg_us, t_tris_us, t_copy_us;
 } e3d_stats;
 const e3d_stats *e3d_get_stats(e3d_t *e);
 
