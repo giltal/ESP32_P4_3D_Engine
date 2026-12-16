@@ -36,7 +36,10 @@
 #define free_fast  e3d_port_free_aligned
 
 #define SRAM_CHUNKS  8             /* per thread: 8 x 6 KB */
-#define SRAM_RESERVE (40 * 1024)
+#ifndef E3D_SRAM_RESERVE          /* an app with its own SRAM needs (TLS) can raise it: -DE3D_SRAM_RESERVE=... */
+#define E3D_SRAM_RESERVE (40 * 1024)
+#endif
+#define SRAM_RESERVE E3D_SRAM_RESERVE
 #define DMA_RESERVE  (48 * 1024)   /* of that, DMA-capable: SD card transfers and Wi-Fi buffers */
 #define NEAR    2.0f               /* view-space x of the near plane */
 #define TILE_H  16
