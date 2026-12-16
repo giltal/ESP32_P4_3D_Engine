@@ -432,11 +432,23 @@ static inline prim_t *push(geo_t *g, int layer)
     return &l->ch[n / CHUNK][n % CHUNK];
 }
 
-/* bins are small and hot: SRAM when it can */
+/* bins are small and hot: SRAM while that leaves SRAM_RESERVE free and DMA_RESERVE of it
+ * DMA-capable, as for the SRAM chunks, else PSRAM. There are bands x layers x 2 of them and
+ * they grow with the scene: unchecked they used up the internal RAM an app needs for the SD
+ * card or TLS (found by youkorr in Karting HD, where saving failed) */
+static void *bin_buf(size_t n)
+{
+#ifndef E3D_HOST
+    if (e3d_port_sram_free() < SRAM_RESERVE + n + 1024 || e3d_port_dma_free() < DMA_RESERVE + n + 1024)
+        return e3d_port_ext_alloc(n);
+#endif
+    return alloc_fast(n);
+}
+
 static bool bin_grow(bin_t *bin)
 {
     int cap = bin->cap ? bin->cap * 2 : 64;
-    uint16_t *q = alloc_fast(sizeof(*q) * (size_t)cap);
+    uint16_t *q = bin_buf(sizeof(*q) * (size_t)cap);
     if (!q)
         return false;
     if (bin->i) {
