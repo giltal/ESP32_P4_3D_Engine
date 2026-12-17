@@ -1369,6 +1369,18 @@ E3D_FAST static void draw_object(e3d_t *e, geo_t *g, const job_t *j)
         }
         if (!front && !two_sided && !wire)
             continue;
+        if (unlit && fast) {
+            /* All corners share one colour. For a byte, rounding clampc maps only 0 to 1. */
+            uint8_t r = o->color < 0 ? tri->r : (o->color >> 16) & 255;
+            uint8_t g0 = o->color < 0 ? tri->g : (o->color >> 8) & 255;
+            uint8_t b = o->color < 0 ? tri->b : o->color & 255;
+            uint8_t c[3] = { r ? r : 1, g0 ? g0 : 1, b ? b : 1 };
+            uint8_t rgb[3][3];
+            for (int k = 0; k < 3; k++)
+                memcpy(rgb[k], c, sizeof(c));
+            push_sv(e, g, layer, mode, &sv[i0], &sv[i1], &sv[i2], rgb);
+            continue;
+        }
         float sign = front ? 1.f : -1.f;
 
         float base[3];
